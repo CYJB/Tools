@@ -606,10 +606,24 @@ sealed class ApplyCommand : AsyncCommand<ApplyCommand.Settings>
 			args.AddRange(["-map", "0:s?"]);
 			// 没有章节时用 -map_chapters -1 清空，否则 ffmpeg 会保留原文件的章节。
 			args.AddRange(["-map_chapters", chaptersFile.Chapters.Count > 0 ? "1" : "-1", "-map_metadata", "1"]);
+			bool keepLyrics = false;
 			if (lyrics != null)
 			{
 				// ffmetadata 表示不了多行值，歌词只能作为命令行参数直接传，才能保住里面的换行。
-				args.AddRange(["-metadata", "lyrics=" + lyrics]);
+				// 命令行有长度上限（见 CommandLineFits）：放不下时只能如实说，-map_metadata 1 会把
+				// ©lyr 丢掉，但字幕轨还在，所以不能为了这一份元数据让 apply 直接崩掉。
+				string lyricsArg = "lyrics=" + lyrics;
+				keepLyrics = AudiobookUtils.CommandLineFits(args, lyricsArg);
+				if (keepLyrics)
+				{
+					args.AddRange(["-metadata", lyricsArg]);
+				}
+				else
+				{
+					AnsiConsole.MarkupLine($"[yellow]原文件的 ©lyr 有 {lyrics.Length.ToString(CultureInfo.InvariantCulture)} 字符，"
+						+ $"写成命令行参数会超过系统上限（{AudiobookUtils.CommandLineBudget.ToString(CultureInfo.InvariantCulture)} 字符），"
+						+ "本次重封装无法保留它（字幕轨仍在）[/]");
+				}
 			}
 			args.AddRange(["-c", "copy"]);
 			// major_brand 是 muxer 选项、不走 metadata 映射，每次重封装都必须重新指定，
@@ -619,7 +633,7 @@ sealed class ApplyCommand : AsyncCommand<ApplyCommand.Settings>
 			await ProcessRun.RunAsync(VideoUtils.FFmpegPath, args, null, cancellationToken);
 			int expectedVideos = coverIndex >= 0 ? 1 : (probe.Streams ?? []).Count(s => s.CodecType == "video");
 			await AudiobookUtils.VerifyOutputAsync(tempFile, chaptersFile.Chapters, expectedVideos, duration, cancellationToken,
-				subtitleTracks, lyrics != null);
+				subtitleTracks, keepLyrics);
 			if (AudiobookUtils.PathEquals(output, file))
 			{
 				string backup = file + ".backup";
@@ -730,6 +744,40 @@ static class AudiobookUtils
 	/// 无 BOM 的 UTF-8 编码。
 	/// </summary>
 	public static readonly UTF8Encoding Utf8NoBom = new(false);
+
+	/// <summary>
+	/// 子进程命令行的长度预算。
+	/// </summary>
+	/// <remarks>
+	/// Windows 的 CreateProcess 上限是 32767 个字符（含结尾的 '\0'），超过时 Process.Start 直接抛
+	/// Win32Exception「文件名或扩展名太长」——那句话会把人往文件路径上带，其实跟路径长度无关，
+	/// 是整条命令行太长。macOS/Linux 的 ARG_MAX 有一两 MB，但 Linux 对单个参数的限制
+	/// （MAX_ARG_STRLEN）只有 128KB，所以取更保守的值。
+	/// <para>
+	/// 真正可能撑爆命令行的只有 ©lyr 歌词：整本书的 lrc 少则几十 KB，大书能到几百 KB，
+	/// 而它偏偏只能走 <c>-metadata</c> 命令行参数（ffmetadata 表示不了多行值）。见 <see cref="CommandLineFits"/>。
+	/// </para>
+	/// </remarks>
+	public static int CommandLineBudget => OperatingSystem.IsWindows() ? 30_000 : 120_000;
+
+	/// <summary>
+	/// 判断把这些参数（外加一个 <paramref name="extraArg"/>）交给子进程，命令行会不会超过系统上限。
+	/// </summary>
+	/// <remarks>
+	/// 每个参数按「长度 + 3」估算：.NET 会给需要加引号的参数包上引号、转义里面的引号，
+	/// 剩下的余量（Windows 上约 2700 字符）够覆盖这种开销。
+	/// </remarks>
+	/// <param name="args">已经确定要传的参数。</param>
+	/// <param name="extraArg">准备追加的那个长度不受控的参数，没有时传 <c>null</c>。</param>
+	public static bool CommandLineFits(IEnumerable<string> args, string? extraArg = null)
+	{
+		long length = extraArg == null ? 0 : extraArg.Length + 3L;
+		foreach (string arg in args)
+		{
+			length += arg.Length + 3L;
+		}
+		return length <= CommandLineBudget;
+	}
 
 	/// <summary>
 	/// 自动对齐源码率时的下限。
@@ -1358,7 +1406,7 @@ static class AudiobookUtils
 				string detail = (lyrics.MissingCount > 0 ? $"，{lyrics.MissingCount} 个音频没有同名 lrc" : "")
 					+ (lyrics.EmptyCount > 0 ? $"，{lyrics.EmptyCount} 个 lrc 里没有可用歌词" : "")
 					+ (lyrics.GbkCount > 0 ? $"，{lyrics.GbkCount} 个按 GBK 读取" : "");
-				ctx.MarkupLine($"[grey]{desc}：{lyrics.FileCount} 个同名 lrc 合成 {lyrics.LineCount} 行歌词，写入 mov_text 字幕轨和 ©lyr 元数据{detail}[/]");
+				ctx.MarkupLine($"[grey]{desc}：{lyrics.FileCount} 个同名 lrc 合成 {lyrics.LineCount} 行歌词，写入 mov_text 字幕轨{detail}[/]");
 			}
 			else
 			{
@@ -1474,11 +1522,27 @@ static class AudiobookUtils
 				args.AddRange(["-map", $"{subtitleIndex}:s", "-c:s", "mov_text", "-disposition:s:0", "default"]);
 			}
 			args.AddRange(["-map_chapters", metaIndex.ToString(), "-map_metadata", metaIndex.ToString()]);
+			// ffmetadata 表示不了多行值（换行就是记录分隔符，后面的行会被静默丢掉），所以歌词只能作为
+			// 命令行参数直接传给 -metadata，这样才能保住里面的换行。但命令行本身有长度上限（见
+			// CommandLineFits），整本书的歌词少则几十 KB、大书能到几百 KB，超过上限时 ffmpeg 根本起不来
+			// （Win32Exception「文件名或扩展名太长」，退出都没退）。这时跳过 ©lyr：完整歌词已经在
+			// mov_text 字幕轨里，不能因为一份元数据让整本书合不出来。
+			bool lyricsTag = false;
 			if (hasLyrics)
 			{
-				// ffmetadata 表示不了多行值（换行就是记录分隔符，后面的行会被静默丢掉），
-				// 所以歌词只能作为命令行参数直接传给 -metadata，这样才能保住里面的换行。
-				args.AddRange(["-metadata", "lyrics=" + lyrics!.LrcText]);
+				string lyricsArg = "lyrics=" + lyrics!.LrcText;
+				lyricsTag = AudiobookUtils.CommandLineFits(args, lyricsArg);
+				if (lyricsTag)
+				{
+					args.AddRange(["-metadata", lyricsArg]);
+					ctx.MarkupLine($"[grey]{desc}：歌词同时写进 ©lyr 元数据（{lyrics.LrcText.Length.ToString(CultureInfo.InvariantCulture)} 字符）[/]");
+				}
+				else
+				{
+					ctx.MarkupLine($"[yellow]{desc}：歌词 {lyrics.LrcText.Length.ToString(CultureInfo.InvariantCulture)} 字符，"
+						+ $"写成 ©lyr 会超过命令行上限（{AudiobookUtils.CommandLineBudget.ToString(CultureInfo.InvariantCulture)} 字符），"
+						+ "只保留字幕轨[/]");
+				}
 			}
 			if (copyAudio)
 			{
@@ -1519,7 +1583,7 @@ static class AudiobookUtils
 				}
 			}, cancellationToken);
 			FFprobeResult outputProbe = await VerifyOutputAsync(tempOutput, chapters, cover != null ? 1 : 0, totalSeconds,
-				cancellationToken, hasLyrics ? 1 : 0, hasLyrics);
+				cancellationToken, hasLyrics ? 1 : 0, lyricsTag);
 			double actualDuration = GetAudioDuration(outputProbe);
 			string? outputDir = Path.GetDirectoryName(output);
 			if (outputDir != null)

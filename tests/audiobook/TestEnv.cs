@@ -282,6 +282,18 @@ public sealed class TestEnv : IDisposable
 		File.WriteAllBytes(Path.Combine(Ws, "lyrics", "02.lrc"),
 			Encoding.GetEncoding("GBK").GetBytes("[ti:第二章]\n[00:01.00]第二章的歌词\n"));
 
+		// biglyrics：整本书的歌词超过命令行上限。©lyr 只能走 `-metadata` 命令行参数（ffmetadata
+		// 表示不了多行值），而 Windows 的 CreateProcess 上限是 32767 字符，超了 ffmpeg 直接起不来。
+		// 300 行 × 600 字 ≈ 180K 字符，Windows（30K）和 macOS/Linux（120K）的预算都超。
+		Gen("biglyrics/ch1.mp3", 32, "-c:a", "libmp3lame", "-b:a", "32k");
+		StringBuilder big = new("[ti:超长歌词]\n");
+		for (int i = 0; i < 300; i++)
+		{
+			big.Append("[00:").Append((i / 100).ToString("D2")).Append('.').Append((i % 100).ToString("D2"))
+				.Append(']').Append('歌', 600).Append('\n');
+		}
+		File.WriteAllText(Path.Combine(Ws, "biglyrics", "ch1.lrc"), big.ToString(), new UTF8Encoding(false));
+
 		// drift：tone/silence 交替 6 段，用于样本级验证章节边界是否累积漂移。
 		// 静音段的真实起点就是对应章节的开始时间，可以解码成 PCM 后逐样本找出来当真值。
 		GenerateDrift("cbr_xing", ["-c:a", "libmp3lame", "-b:a", "128k"]);                    // 有 Xing 头，容器时长准确

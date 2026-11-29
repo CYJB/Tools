@@ -78,6 +78,7 @@ Calibre 的数据模型是「一条记录 → 每个格式恰好一个文件」�
 - 没有同名 lrc 的音频直接跳过；时间戳超出该章节长度的行会被丢掉（lrc 和音频不配套时最典型的症状就是这种行）。
 - 编码：先按 UTF-8 读，失败再按 GBK，带 BOM 的 UTF-16 也认。歌词文件常是千千静听这类老工具导出的 GBK，按 UTF-8 硬读会静默变成乱码、还会一路写进书里。
 - 歌词不参与章节计算。`apply` 会原样保留字幕轨和 `©lyr`（改章节不会把歌词弄丢），`info` 会显示歌词字符数和字幕轨条数。
+- `©lyr` 有个硬限制：ffmetadata 表示不了多行值，歌词只能作为 `-metadata` 的**命令行参数**传给 ffmpeg，而命令行有长度上限（Windows 是 32767 字符，工具按 30000 留余量）。整本书的歌词少则几十 KB、大书能到几百 KB，超过上限时工具会**跳过 `©lyr`、只保留字幕轨**并提示字符数——宁可少一份元数据，也不能让整本书合不出来（ffmpeg 在超长命令行下根本起不来）。
 
 ### info
 
@@ -211,7 +212,7 @@ dotnet run audiobook.cs -- apply 三体.m4b     # 写回，原文件留 三体.m
 dotnet run audiobook.cs -- merge 三体
 ```
 
-每个 `01.lrc` 的歌词按所属章节的起点平移后合成一条，写进 m4b 的 `mov_text` 字幕轨和 `©lyr` 元数据，播放器里能跟着音频显示。
+每个 `01.lrc` 的歌词按所属章节的起点平移后合成一条，写进 m4b 的 `mov_text` 字幕轨和 `©lyr` 元数据（歌词太长、命令行放不下时只写字幕轨，见[上文](#歌词同名-lrc)），播放器里能跟着音频显示。
 
 ## ffmpeg 在这个场景下的静默失败
 
@@ -243,6 +244,8 @@ dotnet run audiobook.cs -- merge 三体
 
 另外，`merge` 和 `apply` **每次都会回读校验输出**（章节数、章节标题、章节起点、`major_brand`、`media_type`、章节轨条数、封面流条数、音频时长），校验通过才落位；失败时原文件不动、临时文件清掉。因为 ffmpeg 在上面至少四种情况下都会返回 0，不回读就等于赌运气。
 
+还有一条和 ffmpeg 无关的系统限制：**命令行长度**。Windows 的 `CreateProcess` 上限是 32767 个字符，超了连进程都起不来，报的还是「文件名或扩展名太长」（`ERROR_FILENAME_EXCED_RANGE`，和路径长度无关，极易误判成路径问题）。本工具里唯一可能撑爆命令行的是 `©lyr` 歌词，所以它在写到命令行之前会先算长度（[`CommandLineFits`](audiobook.cs)），放不下就跳过 `©lyr` 并提示；其他工具万一踩到，`utils/process.cs` 会把这条 Win32 异常翻成「命令行太长（约 N 个字符）」再抛出。
+
 ## 测试
 
 端到端测试在 [tests/audiobook/](tests/audiobook/CONTEXT.md)，用 xUnit：
@@ -251,7 +254,7 @@ dotnet run audiobook.cs -- merge 三体
 dotnet test tests/audiobook/Audiobook.Tests.csproj
 ```
 
-默认 79 个用例、约 1 分半，覆盖三条拼接路径、自然序、章节增删改、往返幂等（含音频裸流 MD5 比对）、BOM/CRLF、全部报错路径、格式诊断、码率/采样率/声道对齐、同名 lrc 的字幕轨与歌词元数据，以及用样本级 PCM 分析验证章节边界不会累积漂移。
+默认 80 个用例、约 1 分半，覆盖三条拼接路径、自然序、章节增删改、往返幂等（含音频裸流 MD5 比对）、BOM/CRLF、全部报错路径、格式诊断、码率/采样率/声道对齐、同名 lrc 的字幕轨与歌词元数据（含歌词超过命令行上限时退回只写字幕轨），以及用样本级 PCM 分析验证章节边界不会累积漂移。
 
 跑的是 `dotnet build audiobook.cs` 产出的真实可执行文件，Windows 和 macOS 都能跑。唯一一个默认跳过的用例是 25 小时长书的时间戳回绕测试（要造一个约 85MB 的文件），用 `$env:AUDIOBOOK_TEST_LONG = "1"` 打开。
 

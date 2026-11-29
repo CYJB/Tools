@@ -76,6 +76,25 @@ public sealed class LyricTests(TestEnv env)
 		Assert.Null(probe.Lyrics);
 	}
 
+	[Fact(DisplayName = "歌词超过命令行上限时只写字幕轨，不写 ©lyr，合并照样成功")]
+	public void SkipsHugeLyricsTag()
+	{
+		// ©lyr 只能走 `-metadata` 命令行参数（ffmetadata 表示不了多行值），而命令行长度是有上限的：
+		// 大书的歌词能到几百 KB，硬写会让 ffmpeg 根本起不来（Win32Exception「文件名或扩展名太长」）。
+		// 这时必须跳过 ©lyr——完整歌词还在字幕轨里——而不是让整本书合不出来。
+		string output = env.Out($"biglyrics-{Guid.NewGuid():N}.m4b");
+		string log = env.RunOk(["merge", env.Dir("biglyrics"), "-o", output]);
+		Assert.Contains("超过命令行上限", Text.Flat(log));
+
+		Probe probe = Probe.Of(output);
+		Assert.Equal(1, probe.SubtitleStreams);
+		Assert.Equal("mov_text", probe.SubtitleCodec);
+		Assert.Equal(1, probe.ChapterCount);
+		Assert.Null(probe.Lyrics);
+		// 字幕轨里仍然是完整歌词，不能因为 ©lyr 放不下就把歌词一起丢了。
+		Assert.Contains("歌", Probe.ExtractSubtitles(output));
+	}
+
 	[Fact(DisplayName = "apply 原样保留字幕轨和 ©lyr，音频流仍然逐位不变")]
 	public void ApplyPreservesLyrics()
 	{
