@@ -3,9 +3,24 @@
 把一个目录里所有加了密（或者伪装成别的文件）的压缩包还原出来。工具只做两件事：
 **先认结构，再按对应的加密方式解密**。
 
-```powershell
-auto-decrypt <目录> [密码...]
+## 用法
 
+`dotnet run auto-decrypt.cs -- <目录> [密码...] [OPTIONS]`
+
+参数：
+
+- `目录`：要扫描的目录，只处理里面的文件（子目录见 `-r`）。
+- `密码...`：零个或多个候选密码，按给出的顺序先试，然后才试历史密码。
+
+选项：
+
+- `-o, --output <DIR>`：输出根目录，默认为 `<目录>/_decrypted`。
+- `-r, --recursive`：递归子目录，默认只扫顶层。
+- `-d, --depth <N>`：级联层数，默认 `1`（只解目录里的文件）。
+- `--dry-run`：只识别结构和加密方式，不落盘。
+- `--config <FILE>`：配置文件路径，默认为脚本目录下的 `auto-decrypt.config.json`。
+
+```powershell
 auto-decrypt D:\downloads                # 只用配置里的历史密码猜
 auto-decrypt D:\downloads pwd1 pwd2      # 先试 pwd1、pwd2，再试历史密码
 auto-decrypt D:\downloads --dry-run      # 只认结构，不落盘
