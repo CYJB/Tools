@@ -65,7 +65,7 @@ sealed class DecryptCommand : AsyncCommand<DecryptCommand.Settings>
 		[CommandOption("-r|--recursive")]
 		public bool Recursive { get; init; }
 
-		[Description("级联层数：解出来的文件如果还是加密容器，最多再解几层（默认 1，即只解目录里的文件）。")]
+		[Description("级联层数：解出来的文件如果还是加密容器，最多再解几层（默认 5；1 表示只解目录里的文件）。")]
 		[CommandOption("-d|--depth <N>")]
 		public int? Depth { get; init; }
 
@@ -92,7 +92,7 @@ sealed class DecryptCommand : AsyncCommand<DecryptCommand.Settings>
 			?? Path.Combine(FileUtils.GetScriptFolder(), "auto-decrypt.config.json");
 		ConfigHolder<AutoDecryptConfig> holder = new(configPath);
 		AutoDecryptConfig config = holder.Config;
-		int depth = Math.Max(1, settings.Depth ?? (config.MaxDepth > 0 ? config.MaxDepth : 1));
+		int depth = Math.Max(1, settings.Depth ?? (config.MaxDepth > 0 ? config.MaxDepth : 5));
 		string output = Path.GetFullPath(settings.Output ?? Path.Combine(directory, "_decrypted"));
 		PasswordBook book = new(config.Passwords);
 		List<string> explicitPasswords = [.. (settings.Passwords ?? []).Where(p => !string.IsNullOrEmpty(p))];

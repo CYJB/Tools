@@ -212,17 +212,65 @@ public sealed class EngineTests
 		}
 	}
 
-	/// <summary>跑一次引擎。</summary>
+	/// <summary>
+	/// 默认级联 5 层：三层套娃的 7z 会一直解到底，不用手动加 -d。
+	/// </summary>
+	[SevenZFact]
+	public async Task CascadesThroughNestedArchivesByDefault()
+	{
+		string workspace = TestPaths.NewWorkspace("engine-chain");
+		try
+		{
+			// 中间产物放在 build/ 里（非递归扫描不会碰它），只把最外层放进待解目录。
+			string build = Path.Combine(workspace, "build");
+			Directory.CreateDirectory(build);
+			File.WriteAllText(Path.Combine(build, "leaf.txt"), "nested leaf");
+			foreach ((string archive, string member) in new[]
+			{
+				("level3.7z", "leaf.txt"),
+				("level2.7z", "level3.7z"),
+				("level1.7z", "level2.7z"),
+			})
+			{
+				(int exitCode, string output) = TestPaths.Run(TestPaths.SevenZPath!,
+					["a", archive, member, "-mx=0", "-mtm=off", "-mtc=off", "-mta=off"], build);
+				Assert.True(exitCode == 0, output);
+			}
+			File.Copy(Path.Combine(build, "level1.7z"), Path.Combine(workspace, "level1.7z"));
+
+			// 不给 depth，用引擎的默认值。
+			AutoDecryptReport report = await RunAsync(workspace, new PasswordBook(), [], depth: 0);
+
+			Assert.Equal(3, report.Succeeded);
+			Assert.Equal("nested leaf", File.ReadAllText(
+				Path.Combine(workspace, "_out", "level1", "level2", "level3", "leaf.txt")));
+		}
+		finally
+		{
+			TestPaths.Cleanup(workspace);
+		}
+	}
+
+	/// <summary>跑一次引擎，depth 为 0 时用默认值。</summary>
 	private static Task<AutoDecryptReport> RunAsync(string workspace, PasswordBook book,
-		IReadOnlyList<string> passwords, int depth = 2)
+		IReadOnlyList<string> passwords, int depth = 0)
 	{
 		AutoDecryptEngine engine = new(book);
-		return engine.RunAsync(new AutoDecryptOptions
-		{
-			Directory = workspace,
-			OutputDirectory = Path.Combine(workspace, "_out"),
-			MaxDepth = depth,
-			Passwords = passwords,
-		});
+		string output = Path.Combine(workspace, "_out");
+		// 不设 MaxDepth 走的就是 AutoDecryptOptions 里的默认值，专门留着测「默认 5 层」。
+		return depth > 0
+			? engine.RunAsync(new AutoDecryptOptions
+			{
+				Directory = workspace,
+				OutputDirectory = output,
+				MaxDepth = depth,
+				Passwords = passwords,
+			})
+			: engine.RunAsync(new AutoDecryptOptions
+			{
+				Directory = workspace,
+				OutputDirectory = output,
+				Passwords = passwords,
+			});
 	}
 }

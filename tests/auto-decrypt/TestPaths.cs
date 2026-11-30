@@ -21,8 +21,11 @@ internal static class TestPaths
 	/// <summary>夹具里的某个文件。</summary>
 	public static string Fixture(string relative) => Path.Combine(Fixtures, relative);
 
-	/// <summary>PATH 上能不能找到 7z（7z / RAR 相关的用例需要它）。</summary>
-	public static bool HasSevenZip { get; } = FindOnPath(OperatingSystem.IsWindows() ? "7z.exe" : "7z") != null;
+	/// <summary>PATH 上的 7z 路径，没有时为 null（7z / RAR 相关的用例需要它）。</summary>
+	public static string? SevenZPath { get; } = FindOnPath(OperatingSystem.IsWindows() ? "7z.exe" : "7z");
+
+	/// <summary>PATH 上能不能找到 7z。</summary>
+	public static bool HasSevenZip => SevenZPath != null;
 
 	/// <summary>在 PATH 上找可执行文件。</summary>
 	public static string? FindOnPath(string executable)

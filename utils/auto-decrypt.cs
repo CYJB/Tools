@@ -18,8 +18,11 @@ public sealed class AutoDecryptOptions
 	public required string OutputDirectory { get; init; }
 	/// <summary>是否递归子目录。</summary>
 	public bool Recursive { get; init; }
-	/// <summary>级联层数，1 表示只处理传入目录里的文件（不往解出来的压缩包里再解一层）。</summary>
-	public int MaxDepth { get; init; } = 1;
+	/// <summary>
+	/// 级联层数：解出来的文件如果还是加密容器（例如 ZIP 信封里放的是 rar），最多再解几层。
+	/// 1 表示只处理传入目录里的文件。
+	/// </summary>
+	public int MaxDepth { get; init; } = 5;
 	/// <summary>命令行显式传入的密码，按顺序尝试。</summary>
 	public IReadOnlyList<string> Passwords { get; init; } = [];
 	/// <summary>只识别不落盘。</summary>

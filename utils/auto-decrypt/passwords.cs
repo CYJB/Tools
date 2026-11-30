@@ -72,5 +72,5 @@ public sealed class AutoDecryptConfig
 	/// <summary>
 	/// 级联解密的层数：解出来的文件如果还是加密容器，最多再解几层（1 表示不再往下解）。
 	/// </summary>
-	public int MaxDepth { get; set; } = 1;
+	public int MaxDepth { get; set; } = 5;
 }

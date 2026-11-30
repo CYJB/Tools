@@ -16,7 +16,7 @@
 
 - `-o, --output <DIR>`：输出根目录，默认为 `<目录>/_decrypted`。
 - `-r, --recursive`：递归子目录，默认只扫顶层。
-- `-d, --depth <N>`：级联层数，默认 `1`（只解目录里的文件）。
+- `-d, --depth <N>`：级联层数，默认 `5`（解出来的文件里还有压缩包就继续解）。
 - `--dry-run`：只识别结构和加密方式，不落盘。
 - `--config <FILE>`：配置文件路径，默认为脚本目录下的 `auto-decrypt.config.json`。
 
@@ -25,14 +25,15 @@ auto-decrypt D:\downloads                # 只用配置里的历史密码猜
 auto-decrypt D:\downloads pwd1 pwd2      # 先试 pwd1、pwd2，再试历史密码
 auto-decrypt D:\downloads --dry-run      # 只认结构，不落盘
 auto-decrypt D:\downloads -o D:\out -r   # 指定输出目录、递归子目录
-auto-decrypt D:\downloads -d 2           # 解出来的文件里还有压缩包时，再解一层
+auto-decrypt D:\downloads -d 1           # 只解目录里的文件，不往内层压缩包里钻
 ```
 
 解密成功的密码会自动记进 `auto-decrypt.config.json`（脚本目录下，不进 git），下次不传密码也能猜中。
 解开的结果放在 `<目录>/_decrypted/<名字>/`，同名时自动加序号。
 
-**级联默认是 1 层**（只解目录里的文件）。解出来的文件如果还是压缩包，报告里会写
-「里面还有 N 个压缩包（加 -d 2 继续解）」——这类内层包往往很大，默认不自动解，免得一次把磁盘写满。
+**级联默认 5 层**：解出来的文件如果还是压缩包（PDF 信封里通常是 rar），会接着往下解，
+一直到没有容器或者到第 5 层为止，所以这类文件一次就能拿到里面的图片/视频。
+内层包往往很大，注意留够磁盘；只想解目录里的文件时加 `-d 1`。
 
 ---
 
@@ -192,12 +193,12 @@ MAC密钥 = km[密钥长度 .. 2*密钥长度]
 ```json
 {
   "Passwords": ["最近用过的密码", "更早的密码"],
-  "MaxDepth": 1
+  "MaxDepth": 5
 }
 ```
 
-`MaxDepth` 是级联层数：解出来的文件如果本身还是加密容器（例如信封里装的是加密 7z），最多再解几层。
-默认 1，也就是只解传入目录里的文件；`-d 2` 才会把解出来的内层包也解开。
+`MaxDepth` 是级联层数：解出来的文件如果本身还是加密容器（例如信封里装的是 rar，rar 里又套了 7z），
+最多再解几层。默认 5，一般够用；`-d 1` 则只解传入目录里的文件。
 
 ### 4.1 失败怎么提示
 
@@ -217,8 +218,11 @@ MAC密钥 = km[密钥长度 .. 2*密钥长度]
 │   └── docs/second.txt
 ├── folder/                  # 改名分卷拼回来后的内容
 │   └── readme.txt
-└── nested/                  # 默认只到这里；加 -d 2 才会继续往 payload/ 里解
-    └── payload.7z
+└── merged/                  # 级联：信封里是 rar/7z 就一层层解到文件
+    ├── merged.rar
+    ├── merged/2019/0001.jpg
+    └── merged/nested.7z/
+        └── readme.txt
 ```
 
 整个流程是流式的：ZIP 解密按 64 KB 一块生成密钥流，7z 解压交给外部进程，
