@@ -24,6 +24,7 @@
 | `string` | 字符串辅助（`StringUtils.RandomString`） |
 | `code-pages` | 字符编码支持（`CodePages.RegisterGBK`） |
 | `lrc` | lrc 歌词的解析、时间轴平移与序列化（`Lrc.Parse` / `Lrc.BuildCues` / `Lrc.ToLrc` / `Lrc.ToSrt` / `Lrc.FindSidecarFiles`，`audiobook` 用它把同名 lrc 合进 m4b；单元测试在 [tests/lrc](../tests/lrc/CONTEXT.md)） |
+| `auto-decrypt` | 批量解密引擎（`AutoDecryptEngine`：扫描、分卷分组、结构探测、密码猜测、级联），具体实现在子目录 `auto-decrypt/` |
 
 ## 子目录
 
@@ -60,3 +61,16 @@
 | 文件 | 说明 |
 |:----:|------|
 | `bool-converter.cs` | 把 null、字符串、数字都当作 bool 读取的转换器（`BooleanJsonConverter`） |
+
+### `auto-decrypt/` — 批量解密
+
+入口为 `auto-decrypt.cs`，子目录存放具体实现。
+
+| 文件 | 说明 |
+|:----:|------|
+| `zip-envelope.cs` | ZIP 结构解析（EOCD / 中央目录 / 三种偏移布局）与 WinZip AES 解密（`ZipProbe` / `ZipExtractor` / `CtrDecryptStream`） |
+| `units.cs` | 分卷分组、容器签名探测（`UnitScanner` / `ArchiveProber`） |
+| `decryptors.cs` | 各种解密手段与注册表（`IDecryptor` / `ZipEnvelopeDecryptor` / `SevenZipDecryptor` / `RarDecryptor`） |
+| `passwords.cs` | 密码候选与历史（`PasswordBook`）、配置模型（`AutoDecryptConfig`） |
+
+新增一种加密方式：实现 `IDecryptor` 并加进 `Decryptors.All`，扫描、密码猜测、报告都不用改。

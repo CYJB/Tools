@@ -1,0 +1,134 @@
+namespace AutoDecryptTests;
+
+/// <summary>
+/// 命令行级用例：真的把 auto-decrypt.cs 构建成可执行文件再调用（参数解析、退出码、配置落盘都在这层）。
+/// </summary>
+public sealed class CliTests
+{
+	private const string Password256 = "Aes256-Fix";
+
+	/// <summary>带密码跑一次：解出文件，并把密码记进配置文件。</summary>
+	[Fact]
+	public void DecryptsAndWritesHistory()
+	{
+		(string? tool, string log) = ToolBuilder.Get();
+		Assert.True(tool != null, log);
+		string workspace = TestPaths.NewWorkspace("cli-ok");
+		try
+		{
+			string fixture = TestPaths.CopyFixture(workspace, "envelope/aes256.pdf");
+			string config = Path.Combine(workspace, "auto-decrypt.config.json");
+			string output = Path.Combine(workspace, "out");
+			(int exitCode, string text) = TestPaths.Run(tool!,
+				[workspace, Password256, "-o", output, "--config", config], workspace);
+
+			Assert.True(exitCode == 0, text);
+			Assert.True(File.Exists(Path.Combine(output, "aes256", "readme.txt")), text);
+			Assert.Equal("auto-decrypt fixture payload v1",
+				File.ReadAllText(Path.Combine(output, "aes256", "readme.txt")));
+			Assert.True(File.Exists(config), text);
+			Assert.Contains(Password256, File.ReadAllText(config));
+			Assert.True(File.Exists(fixture));
+		}
+		finally
+		{
+			TestPaths.Cleanup(workspace);
+		}
+	}
+
+	/// <summary>没给密码、历史也是空的时候，退出码非 0，并且提示怎么补密码。</summary>
+	[Fact]
+	public void FailsWithHintWhenPasswordMissing()
+	{
+		(string? tool, string log) = ToolBuilder.Get();
+		Assert.True(tool != null, log);
+		string workspace = TestPaths.NewWorkspace("cli-fail");
+		try
+		{
+			TestPaths.CopyFixture(workspace, "envelope/aes256.pdf");
+			string config = Path.Combine(workspace, "auto-decrypt.config.json");
+			string output = Path.Combine(workspace, "out");
+			(int exitCode, string text) = TestPaths.Run(tool!,
+				[workspace, "-o", output, "--config", config], workspace);
+
+			Assert.Equal(1, exitCode);
+			string flat = Flat(text);
+			Assert.Contains("没解开", flat);
+			Assert.Contains("需要密码", flat);
+		}
+		finally
+		{
+			TestPaths.Cleanup(workspace);
+		}
+	}
+
+	/// <summary>--dry-run 只认结构，不落盘。</summary>
+	[Fact]
+	public void DryRunDoesNotWriteFiles()
+	{
+		(string? tool, string log) = ToolBuilder.Get();
+		Assert.True(tool != null, log);
+		string workspace = TestPaths.NewWorkspace("cli-dry");
+		try
+		{
+			TestPaths.CopyFixture(workspace, "envelope/aes256.pdf");
+			string config = Path.Combine(workspace, "auto-decrypt.config.json");
+			string output = Path.Combine(workspace, "out");
+			(int exitCode, string text) = TestPaths.Run(tool!,
+				[workspace, "--dry-run", "-o", output, "--config", config], workspace);
+
+			Assert.True(exitCode == 0, text);
+			Assert.Contains("可解密", Flat(text));
+			Assert.False(Directory.Exists(output) && Directory.EnumerateFileSystemEntries(output).Any(), text);
+			Assert.False(File.Exists(config), text);
+		}
+		finally
+		{
+			TestPaths.Cleanup(workspace);
+		}
+	}
+
+	/// <summary>把输出里的空白折叠成单个空格：Spectre 会按控制台宽度折行。</summary>
+	private static string Flat(string text)
+	{
+		return string.Join(' ', text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+	}
+}
+
+/// <summary>
+/// 只构建一次 auto-decrypt.cs，所有命令行用例共用。
+/// </summary>
+internal static class ToolBuilder
+{
+	private static readonly Lock Gate = new();
+	private static string? tool;
+	private static string log = "";
+
+	/// <summary>返回可执行文件路径和构建输出；构建失败时路径为 null。</summary>
+	public static (string? Tool, string Log) Get()
+	{
+		lock (Gate)
+		{
+			if (tool != null || log.Length > 0)
+			{
+				return (tool, log);
+			}
+			string bin = Path.Combine(Path.GetTempPath(), $"auto-decrypt-cli-{Guid.NewGuid():N}");
+			Directory.CreateDirectory(bin);
+			(int exitCode, string output) = TestPaths.Run("dotnet",
+				["build", Path.Combine(TestPaths.RepoRoot, "auto-decrypt.cs"), "-o", bin, "--nologo", "-v", "q"],
+				TestPaths.RepoRoot);
+			string executable = Path.Combine(bin, OperatingSystem.IsWindows() ? "auto-decrypt.exe" : "auto-decrypt");
+			if (exitCode != 0 || !File.Exists(executable))
+			{
+				log = output.Contains("无法识别的指令") || output.Contains("unrecognized directive")
+					? $"构建 auto-decrypt.cs 失败：`#:include` 需要 .NET SDK 10.0.300 或更高版本。\n{output}"
+					: $"构建 auto-decrypt.cs 失败（退出码 {exitCode}）：\n{output}";
+				return (null, log);
+			}
+			tool = executable;
+			log = output;
+			return (tool, log);
+		}
+	}
+}

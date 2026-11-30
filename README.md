@@ -7,6 +7,7 @@
 - [打包 epub](./pack-epub.md)
 - [有声书 m4b 合并与编辑](./audiobook.md)
 - [从图片识别书籍目录](./recognize-contents.md)
+- [批量解密伪装容器与加密压缩包](./auto-decrypt.md)
 - [Web 工具](https://cyjb.github.io/Tools/)
   - LRC 歌词合并
   - 日文输入

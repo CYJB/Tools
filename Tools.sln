@@ -12,11 +12,15 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "recognize-contents", "proje
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "audiobook", "project\audiobook.csproj", "{6190E8AC-3FA4-4F03-9BA9-A95422F040D7}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "auto-decrypt", "project\auto-decrypt.csproj", "{83CEA4E3-7CB0-4CD1-B2DC-EA4602ED869A}"
+EndProject
 Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "tests", "tests", "{0AB3BF05-4346-4AA6-1389-037BE0695223}"
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Audiobook.Tests", "tests\audiobook\Audiobook.Tests.csproj", "{098F6AD0-D2CE-43CD-9B9E-4075DC8321DE}"
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Lrc.Tests", "tests\lrc\Lrc.Tests.csproj", "{3F2B7C4E-9A51-4C8D-8E6B-2D4F6A1B7C93}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "AutoDecrypt.Tests", "tests\auto-decrypt\AutoDecrypt.Tests.csproj", "{4C939E03-07C8-4976-AE28-2B7A0043716E}"
 EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
@@ -48,6 +52,14 @@ Global
 		{3F2B7C4E-9A51-4C8D-8E6B-2D4F6A1B7C93}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{3F2B7C4E-9A51-4C8D-8E6B-2D4F6A1B7C93}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{3F2B7C4E-9A51-4C8D-8E6B-2D4F6A1B7C93}.Release|Any CPU.Build.0 = Release|Any CPU
+		{83CEA4E3-7CB0-4CD1-B2DC-EA4602ED869A}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{83CEA4E3-7CB0-4CD1-B2DC-EA4602ED869A}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{83CEA4E3-7CB0-4CD1-B2DC-EA4602ED869A}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{83CEA4E3-7CB0-4CD1-B2DC-EA4602ED869A}.Release|Any CPU.Build.0 = Release|Any CPU
+		{4C939E03-07C8-4976-AE28-2B7A0043716E}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{4C939E03-07C8-4976-AE28-2B7A0043716E}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{4C939E03-07C8-4976-AE28-2B7A0043716E}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{4C939E03-07C8-4976-AE28-2B7A0043716E}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
@@ -59,6 +71,8 @@ Global
 		{6190E8AC-3FA4-4F03-9BA9-A95422F040D7} = {EB1B1211-640D-0C76-A929-990D115248FD}
 		{098F6AD0-D2CE-43CD-9B9E-4075DC8321DE} = {0AB3BF05-4346-4AA6-1389-037BE0695223}
 		{3F2B7C4E-9A51-4C8D-8E6B-2D4F6A1B7C93} = {0AB3BF05-4346-4AA6-1389-037BE0695223}
+		{83CEA4E3-7CB0-4CD1-B2DC-EA4602ED869A} = {EB1B1211-640D-0C76-A929-990D115248FD}
+		{4C939E03-07C8-4976-AE28-2B7A0043716E} = {0AB3BF05-4346-4AA6-1389-037BE0695223}
 	EndGlobalSection
 	GlobalSection(ExtensibilityGlobals) = postSolution
 		SolutionGuid = {90072BB1-17E7-4160-9743-F9FE46FC950E}

@@ -1,0 +1,315 @@
+#!/usr/bin/env -S dotnet --
+#nullable enable
+
+using System.Text.RegularExpressions;
+
+/// <summary>容器类型。</summary>
+public enum ContainerKind
+{
+	/// <summary>认不出来。</summary>
+	Unknown = 0,
+	/// <summary>ZIP（含「宿主 + ZIP 信封」的拼接布局）。</summary>
+	Zip,
+	/// <summary>7z（可能是分卷的首卷）。</summary>
+	SevenZip,
+	/// <summary>RAR（可能是尾部拼接的）。</summary>
+	Rar,
+}
+
+/// <summary>
+/// 一个解密单位：单文件，或者同一组 7z 分卷。
+/// </summary>
+public sealed class DecryptUnit
+{
+	/// <summary>输出用的基名（不含扩展名，也去掉了分卷序号）。</summary>
+	public required string BaseName { get; init; }
+	/// <summary>参与的文件，分卷时按序号升序。</summary>
+	public required List<string> Files { get; init; }
+
+	/// <summary>是否为分卷。</summary>
+	public bool IsVolumes => Files.Count > 1;
+	/// <summary>代表文件，分卷时是首卷。</summary>
+	public string FirstFile => Files[0];
+
+	/// <summary>报告里显示的名字。</summary>
+	public string DisplayName => IsVolumes
+		? $"{Path.GetFileName(Files[0])} 等 {Files.Count} 个分卷"
+		: Path.GetFileName(Files[0]);
+}
+
+/// <summary>
+/// 把目录里的文件分成解密单位：连续编号的 7z 分卷合成一组，其余各自成组。
+/// </summary>
+public static class UnitScanner
+{
+	/// <summary>
+	/// 分卷命名：<c>名字.001</c>、<c>名字.001.txt</c>、<c>名字.7z.001</c> 都能认出来。
+	/// </summary>
+	private static readonly Regex VolumePattern = new(
+		@"^(?<stem>.+)\.(?<index>\d{3})(?<tail>(?:\.[^./\\]+)?)$", RegexOptions.Compiled);
+
+	/// <summary>分卷基名里要再剥一层的压缩包扩展名。</summary>
+	private static readonly string[] ArchiveExtensions = [".7z", ".zip", ".rar"];
+
+	/// <summary>扫描目录。</summary>
+	public static List<DecryptUnit> Scan(string directory, bool recursive)
+	{
+		IEnumerable<string> files = Directory.EnumerateFiles(directory, "*",
+			recursive ? SearchOption.AllDirectories : SearchOption.TopDirectoryOnly);
+		return Group(files);
+	}
+
+	/// <summary>把一批文件分组。</summary>
+	public static List<DecryptUnit> Group(IEnumerable<string> files)
+	{
+		List<string> singles = [];
+		Dictionary<string, List<(int Index, string File)>> groups = new(StringComparer.OrdinalIgnoreCase);
+		foreach (string file in files)
+		{
+			string name = Path.GetFileName(file);
+			Match match = VolumePattern.Match(name);
+			if (!match.Success)
+			{
+				singles.Add(file);
+				continue;
+			}
+			string key = string.Join('\u0000',
+				Path.GetDirectoryName(file) ?? "", match.Groups["stem"].Value, match.Groups["tail"].Value);
+			if (!groups.TryGetValue(key, out List<(int Index, string File)>? list))
+			{
+				list = [];
+				groups[key] = list;
+			}
+			list.Add((int.Parse(match.Groups["index"].Value), file));
+		}
+		List<DecryptUnit> units = [];
+		foreach (List<(int Index, string File)> list in groups.Values)
+		{
+			list.Sort((a, b) => a.Index.CompareTo(b.Index));
+			bool hasFirst = list.Any(p => p.Index == 1);
+			if (!hasFirst || list.Count == 1)
+			{
+				// 缺首卷或只有一卷：按单文件处理，认不出来会在报告里说明。
+				units.AddRange(list.Select(p => Single(p.File)));
+				continue;
+			}
+			string first = list.First(p => p.Index == 1).File;
+			if (!ArchiveProber.HasArchiveSignature(first))
+			{
+				// 只是名字里带数字的普通文件（例如 v1.001.mp4），不要凑成一组。
+				units.AddRange(list.Select(p => Single(p.File)));
+				continue;
+			}
+			units.Add(new DecryptUnit
+			{
+				BaseName = BaseNameOf(Path.GetFileName(first)),
+				Files = [.. list.Select(p => p.File)],
+			});
+		}
+		units.AddRange(singles.Select(Single));
+		// 顺序只影响报告的可读性，按文件名排一下，保证多跑几次结果一致。
+		units.Sort((a, b) => string.Compare(a.FirstFile, b.FirstFile, StringComparison.OrdinalIgnoreCase));
+		return units;
+	}
+
+	/// <summary>单文件单位。</summary>
+	private static DecryptUnit Single(string file) => new()
+	{
+		BaseName = BaseNameOf(Path.GetFileName(file)),
+		Files = [file],
+	};
+
+	/// <summary>
+	/// 从文件名推出输出基名：去掉分卷序号、再剥一层压缩包扩展名。
+	/// </summary>
+	public static string BaseNameOf(string fileName)
+	{
+		Match match = VolumePattern.Match(fileName);
+		string stem = match.Success ? match.Groups["stem"].Value : Path.GetFileNameWithoutExtension(fileName);
+		string extension = Path.GetExtension(stem);
+		return ArchiveExtensions.Contains(extension, StringComparer.OrdinalIgnoreCase)
+			? Path.GetFileNameWithoutExtension(stem)
+			: stem;
+	}
+}
+
+/// <summary>
+/// 一个解密单位的探测结果：只读结构，不涉及密码。
+/// </summary>
+public sealed class ArchiveProbe
+{
+	/// <summary>对应的解密单位。</summary>
+	public required DecryptUnit Unit { get; init; }
+	/// <summary>容器类型。</summary>
+	public ContainerKind Kind { get; set; } = ContainerKind.Unknown;
+	/// <summary>容器签名在文件里的位置，0 表示就是文件本身。</summary>
+	public long SignatureOffset { get; set; }
+	/// <summary>单位的字节数（分卷时是各卷之和）。</summary>
+	public long TotalLength { get; set; }
+	/// <summary>ZIP 结构，非 ZIP 时为 null。</summary>
+	public ZipEnvelope? Zip { get; set; }
+
+	/// <summary>代表文件。</summary>
+	public string FirstFile => Unit.FirstFile;
+}
+
+/// <summary>
+/// 容器探测：先看头部签名，再看尾部有没有 ZIP 结构，最后扫尾部拼接的容器。
+/// </summary>
+public static class ArchiveProber
+{
+	/// <summary>7z 的文件签名。</summary>
+	private static readonly byte[] SevenZSignature = [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C];
+	/// <summary>RAR 4.x 的文件签名。</summary>
+	private static readonly byte[] Rar4Signature = [0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x00];
+	/// <summary>RAR 5.x 的文件签名。</summary>
+	private static readonly byte[] Rar5Signature = [0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x01];
+	/// <summary>ZIP 局部头签名。</summary>
+	private static readonly byte[] ZipLocalSignature = [0x50, 0x4B, 0x03, 0x04];
+
+	/// <summary>找尾部拼接的容器时最多扫多少字节。</summary>
+	private const int TrailingScanLimit = 32 * 1024 * 1024;
+
+	/// <summary>探测一个解密单位。</summary>
+	public static ArchiveProbe Probe(DecryptUnit unit)
+	{
+		ArchiveProbe probe = new()
+		{
+			Unit = unit,
+			TotalLength = unit.Files.Sum(f => new FileInfo(f).Length),
+		};
+		byte[] head = ReadHead(unit.FirstFile, 16);
+		if (StartsWith(head, SevenZSignature))
+		{
+			probe.Kind = ContainerKind.SevenZip;
+			return probe;
+		}
+		if (StartsWith(head, Rar4Signature) || StartsWith(head, Rar5Signature))
+		{
+			probe.Kind = ContainerKind.Rar;
+			return probe;
+		}
+		// 分卷的后续卷只是数据片段，结构上认不出来；只看首卷的签名，不做整包解析。
+		if (!unit.IsVolumes)
+		{
+			ZipEnvelope? zip = ZipProbe.TryRead(unit.FirstFile);
+			if (zip != null)
+			{
+				probe.Kind = ContainerKind.Zip;
+				probe.Zip = zip;
+				return probe;
+			}
+			long offset = FindTrailingSignature(unit.FirstFile);
+			if (offset > 0)
+			{
+				probe.Kind = IsSevenZAt(unit.FirstFile, offset) ? ContainerKind.SevenZip : ContainerKind.Rar;
+				probe.SignatureOffset = offset;
+				return probe;
+			}
+		}
+		return probe;
+	}
+
+	/// <summary>读文件头。</summary>
+	private static byte[] ReadHead(string path, int count)
+	{
+		byte[] buffer = new byte[count];
+		try
+		{
+			using FileStream stream = File.OpenRead(path);
+			int read = 0;
+			while (read < count)
+			{
+				int n = stream.Read(buffer, read, count - read);
+				if (n <= 0)
+				{
+					break;
+				}
+				read += n;
+			}
+			return read == count ? buffer : buffer[..read];
+		}
+		catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+		{
+			return [];
+		}
+	}
+
+	/// <summary>头部是否以指定签名开头。</summary>
+	private static bool StartsWith(byte[] head, byte[] signature)
+	{
+		return head.Length >= signature.Length && head.AsSpan(0, signature.Length).SequenceEqual(signature);
+	}
+
+	/// <summary>
+	/// 文件头是不是已知的压缩包签名（7z / RAR / ZIP）。
+	/// </summary>
+	public static bool HasArchiveSignature(string path)
+	{
+		byte[] head = ReadHead(path, 8);
+		return StartsWith(head, SevenZSignature) || StartsWith(head, Rar4Signature)
+			|| StartsWith(head, Rar5Signature) || StartsWith(head, ZipLocalSignature);
+	}
+
+	/// <summary>
+	/// 在文件里扫尾部拼接的容器签名，返回第一个命中的位置（0 表示头部就是容器，交给调用方忽略）。
+	/// </summary>
+	private static long FindTrailingSignature(string path)
+	{
+		try
+		{
+			using FileStream stream = File.OpenRead(path);
+			long limit = Math.Min(stream.Length, TrailingScanLimit);
+			byte[] buffer = new byte[1 << 20];
+			long position = 0;
+			while (position < limit)
+			{
+				stream.Seek(position, SeekOrigin.Begin);
+				int read = stream.Read(buffer, 0, buffer.Length);
+				if (read <= 0)
+				{
+					break;
+				}
+				for (int i = 0; i + 8 <= read; i++)
+				{
+					if (buffer[i] != 0x37 && buffer[i] != 0x52)
+					{
+						continue;
+					}
+					if (SevenZSignature.AsSpan().SequenceEqual(buffer.AsSpan(i, 6)) ||
+						Rar4Signature.AsSpan().SequenceEqual(buffer.AsSpan(i, 7)) ||
+						Rar5Signature.AsSpan().SequenceEqual(buffer.AsSpan(i, 7)))
+					{
+						long offset = position + i;
+						if (offset > 0)
+						{
+							return offset;
+						}
+					}
+				}
+				// 保留 7 字节重叠，跨块边界的签名才不会漏；剩下的不够 7 字节就不必再读了，
+				// 否则 step 会变成 0，原地打转。
+				int step = read - 7;
+				if (step <= 0)
+				{
+					break;
+				}
+				position += step;
+			}
+		}
+		catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+		{
+			// 读不了就当没有尾部容器。
+		}
+		return 0;
+	}
+
+	/// <summary>指定位置是不是 7z 签名。</summary>
+	private static bool IsSevenZAt(string path, long offset)
+	{
+		using FileStream stream = File.OpenRead(path);
+		stream.Seek(offset, SeekOrigin.Begin);
+		byte[] buffer = new byte[6];
+		return ZipProbe.TryReadExactly(stream, buffer) && buffer.AsSpan().SequenceEqual(SevenZSignature);
+	}
+}

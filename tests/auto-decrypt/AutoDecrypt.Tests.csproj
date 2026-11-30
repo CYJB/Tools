@@ -1,0 +1,43 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+	<TargetFramework>net10.0</TargetFramework>
+	<ImplicitUsings>enable</ImplicitUsings>
+	<Nullable>enable</Nullable>
+	<IsPackable>false</IsPackable>
+	<RootNamespace>AutoDecryptTests</RootNamespace>
+	<!-- utils/*.cs 是 .NET 10 基于文件的应用的模块，顶部有 `#!` / `#:` 指令；
+	     这里把它们编进测试程序集（`#:include` 不会展开，依赖要手工列全）。 -->
+	<Features>FileBasedProgram</Features>
+	<NoWarn>$(NoWarn);CS2002</NoWarn>
+  </PropertyGroup>
+
+  <!-- 包版本由 ../../Directory.Packages.props 集中管理。 -->
+  <ItemGroup>
+	<PackageReference Include="Microsoft.NET.Test.Sdk" />
+	<PackageReference Include="xunit" />
+	<PackageReference Include="xunit.runner.visualstudio" />
+  </ItemGroup>
+
+  <ItemGroup>
+	<Using Include="Xunit" />
+  </ItemGroup>
+
+  <!-- 被测模块。 -->
+  <ItemGroup>
+	<Compile Include="../../utils/7z.cs" />
+	<Compile Include="../../utils/auto-decrypt.cs" />
+	<Compile Include="../../utils/auto-decrypt/decryptors.cs" />
+	<Compile Include="../../utils/auto-decrypt/passwords.cs" />
+	<Compile Include="../../utils/auto-decrypt/units.cs" />
+	<Compile Include="../../utils/auto-decrypt/zip-envelope.cs" />
+	<Compile Include="../../utils/code-pages.cs" />
+	<Compile Include="../../utils/process.cs" />
+  </ItemGroup>
+
+  <!-- 生成夹具的脚本不是测试代码，不参与编译。 -->
+  <ItemGroup>
+	<Compile Remove="fixtures/**/*.cs" />
+  </ItemGroup>
+
+</Project>

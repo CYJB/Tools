@@ -17,6 +17,7 @@
 ```
 .
 ├── audiobook.cs / .md          # 有声书合并成带章节的 m4b，也可编辑元数据和章节
+├── auto-decrypt.cs / .md       # 批量解密伪装容器（宿主 + ZIP 信封）和加密压缩包（7z/RAR 分卷）
 ├── calibre-backup.cs / .md     # calibre 书库备份（→百度网盘）
 ├── compress-media.cs / .md     # 图片/视频压缩
 ├── convert-media.cs            # 音频转 mp3、图片转 png/jpg
@@ -50,6 +51,7 @@
 | `calibre-backup.cs` | 将 calibre 书库加密压缩并备份到百度网盘（`restore` 恢复书库、`clear-history` 清理历史记录） | 7z, baidu-pan, config-holder, md5, string |
 | `compress-media.cs` | 根据分辨率压缩图片和视频 | compress, console, task |
 | `audiobook.cs` | 把目录下的音频合并成带章节的 m4b（`merge`，同名 lrc 一起写进容器），也可以查看（`info`）、导出（`export`）和修改（`apply`）元数据与章节 | console, file, lrc, process, task, video |
+| `auto-decrypt.cs` | 扫描目录，按结构挑解密方式（ZIP 信封的 WinZip AES、7z/RAR 及分卷），用命令行或历史密码猜；解出来的内层容器可按 `-d` 级联 | 7z, file, config-holder + `utils/auto-decrypt/` |
 
 入口只需要 `#:include` 直接依赖的模块，间接依赖由各模块自己 `#:include`（因此同一个文件可能被多次引入，编译时的 CS2002 警告属正常现象）。详见 [utils/CONTEXT.md](utils/CONTEXT.md)。
 
@@ -61,16 +63,19 @@
 
 ## 测试
 
-两个 xUnit 测试工程：
+三个 xUnit 测试工程：
 
 ```powershell
-dotnet test tests/audiobook/Audiobook.Tests.csproj   # audiobook 端到端，需要 ffmpeg，约 1 分半
-dotnet test tests/lrc/Lrc.Tests.csproj               # utils/lrc.cs 单元测试，不需要 ffmpeg，不到 1 秒
+dotnet test tests/audiobook/Audiobook.Tests.csproj     # audiobook 端到端，需要 ffmpeg，约 1 分半
+dotnet test tests/lrc/Lrc.Tests.csproj                 # utils/lrc.cs 单元测试，不需要 ffmpeg，不到 1 秒
+dotnet test tests/auto-decrypt/AutoDecrypt.Tests.csproj # 解密逻辑（夹具） + 命令行，需要 7z 和 SDK 10.0.300+
 ```
 
 `tests/audiobook` 是**端到端**测试：夹具用 `dotnet build audiobook.cs -o <临时目录>` 构建出真实的可执行文件再调用，而不是把源码编进测试程序集（`audiobook.cs` 有顶层语句，一个程序集里只能有一份）。ffmpeg 优先用 `utils/ffmpeg/` 下自带的，找不到时回退到 PATH，所以在 Windows 和 macOS 上都能跑。详见 [tests/audiobook/CONTEXT.md](tests/audiobook/CONTEXT.md)。
 
 `tests/lrc` 简单得多：`utils/lrc.cs` 直接编进测试程序集（靠 `<Features>FileBasedProgram</Features>` 放开文件顶部那些 `#!` / `#:` 指令，`#:include` 不展开，所以 `code-pages.cs` 也要手工列出来），纯函数直接断言。详见 [tests/lrc/CONTEXT.md](tests/lrc/CONTEXT.md)。
+
+`tests/auto-decrypt` 两层都有：结构解析、AES 解密、分卷分组直接编进测试程序集，对着提交进仓库的小夹具断言；参数解析、退出码、配置落盘则用 `dotnet build auto-decrypt.cs` 出来的真实 exe 验证。夹具由 `fixtures/generate.ps1` 用 7z 生成（`-tzip -mem=AESxxx` 产出 WinZip AES），不需要手工维护二进制。详见 [tests/auto-decrypt/CONTEXT.md](tests/auto-decrypt/CONTEXT.md)。
 
 给这个仓库写测试时有三个坑：
 
