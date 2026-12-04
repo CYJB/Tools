@@ -3,7 +3,7 @@ using System.Text;
 namespace AutoDecryptTests;
 
 /// <summary>
-/// ZIP 信封的结构解析与 WinZip AES 解密。
+/// ZIP 信封的结构解析与 WinZip AES / ZipCrypto 解密。
 /// </summary>
 /// <remarks>
 /// 夹具都是 7-Zip 生成的（见 fixtures/generate.ps1），这里断言的是文档里写的结构：
@@ -13,6 +13,7 @@ public sealed class ZipEnvelopeTests
 {
 	private const string Password256 = "Aes256-Fix";
 	private const string Password128 = "Aes128-Fix";
+	private const string PasswordCrypto = "ZipCrypto-Fix";
 
 	/// <summary>绝对偏移布局：中央目录里记的就是文件绝对偏移，EOCD 后面还跟着 PDF 尾巴。</summary>
 	[Fact]
@@ -180,6 +181,98 @@ public sealed class ZipEnvelopeTests
 			ZipEnvelope tampered = ZipProbe.TryRead(path)!;
 			Assert.Throws<ZipIntegrityException>(() =>
 				ZipExtractor.Extract(tampered, path, [Password256], Path.Combine(workspace, "out")));
+		}
+		finally
+		{
+			TestPaths.Cleanup(workspace);
+		}
+	}
+
+	/// <summary>
+	/// 伪装成 mp4 的 ZIP64 容器：条目大小是 0xFFFFFFFF 的占位值（真实大小在 ZIP64 扩展字段里），
+	/// ZIP64 的「记录 + 定位器」夹在中央目录和 EOCD 之间，EOCD 后面还有垃圾和一个空的 mdat box。
+	/// </summary>
+	[Fact]
+	public void ReadsZip64DisguisedMp4()
+	{
+		const string path = "disguise/mp4-zip64.mp4";
+		ZipEnvelope? envelope = ZipProbe.TryRead(TestPaths.Fixture(path));
+		Assert.NotNull(envelope);
+		Assert.False(envelope!.HasEncryption);
+		Assert.True(envelope.Shift > 0);
+		Assert.Equal(2, envelope.Members.Count);
+		Assert.All(envelope.Members, m => Assert.Equal("rel", m.Layout));
+		// 大小来自 ZIP64 扩展字段，不是 0xFFFFFFFF。
+		ZipMember readme = envelope.Members.Single(m => m.Name == "readme.txt");
+		Assert.Equal(31, readme.UncompressedSize);
+		Assert.Equal(31, readme.CompressedSize);
+
+		string workspace = TestPaths.NewWorkspace("zip64");
+		try
+		{
+			string output = Path.Combine(workspace, "out");
+			ZipExtractResult result = ZipExtractor.Extract(envelope, TestPaths.Fixture(path), [], output);
+			Assert.Null(result.Password);
+			Assert.Equal("auto-decrypt fixture payload v1", File.ReadAllText(Path.Combine(output, "readme.txt")));
+			Assert.Equal("second member", File.ReadAllText(Path.Combine(output, "docs", "second.txt")));
+		}
+		finally
+		{
+			TestPaths.Cleanup(workspace);
+		}
+	}
+
+	/// <summary>没有 ZIP64 尾巴的普通信封不能因为多试了几个中央目录位置而认错。</summary>
+	[Fact]
+	public void ReadsPlainEnvelopeWithoutZip64()
+	{
+		ZipEnvelope? envelope = ZipProbe.TryRead(TestPaths.Fixture("envelope/aes128.jpg"));
+		Assert.NotNull(envelope);
+		ZipMember member = Assert.Single(envelope!.Members);
+		Assert.Equal("docs/big.txt", member.Name);
+	}
+
+	/// <summary>传统 ZipCrypto：STORED 和 DEFLATE 两种成员都要能解。</summary>
+	[Fact]
+	public void ExtractsZipCryptoMembers()
+	{
+		const string path = "zipcrypto/zipcrypto.zip";
+		ZipEnvelope? envelope = ZipProbe.TryRead(TestPaths.Fixture(path));
+		Assert.NotNull(envelope);
+		Assert.True(envelope!.HasEncryption);
+		Assert.False(envelope.HasAes);
+		Assert.All(envelope.Members, m => Assert.True(m.IsZipCrypto));
+		Assert.Contains("ZipCrypto", envelope.Describe());
+
+		string workspace = TestPaths.NewWorkspace("zipcrypto");
+		try
+		{
+			string output = Path.Combine(workspace, "out");
+			ZipExtractResult result = ZipExtractor.Extract(envelope, TestPaths.Fixture(path), [PasswordCrypto], output);
+			Assert.Equal(PasswordCrypto, result.Password);
+			Assert.Equal("auto-decrypt fixture payload v1", File.ReadAllText(Path.Combine(output, "readme.txt")));
+			Assert.Equal(new string('A', 2000), File.ReadAllText(Path.Combine(output, "docs", "big.txt")));
+		}
+		finally
+		{
+			TestPaths.Cleanup(workspace);
+		}
+	}
+
+	/// <summary>ZipCrypto 密码不对时要在写盘之前就失败（靠加密头里那 1 字节校验）。</summary>
+	[Fact]
+	public void RejectsWrongZipCryptoPassword()
+	{
+		const string path = "zipcrypto/zipcrypto.zip";
+		ZipEnvelope envelope = ZipProbe.TryRead(TestPaths.Fixture(path))!;
+		string workspace = TestPaths.NewWorkspace("zipcrypto-wrong");
+		try
+		{
+			string output = Path.Combine(workspace, "out");
+			ZipPasswordException error = Assert.Throws<ZipPasswordException>(() =>
+				ZipExtractor.Extract(envelope, TestPaths.Fixture(path), ["not-the-password"], output));
+			Assert.False(error.NeedsPassword);
+			Assert.False(Directory.Exists(output) && Directory.EnumerateFiles(output, "*", SearchOption.AllDirectories).Any());
 		}
 		finally
 		{

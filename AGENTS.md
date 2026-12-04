@@ -17,7 +17,7 @@
 ```
 .
 ├── audiobook.cs / .md          # 有声书合并成带章节的 m4b，也可编辑元数据和章节
-├── auto-decrypt.cs / .md       # 批量解密伪装容器（宿主 + ZIP 信封）和加密压缩包（7z/RAR 分卷）
+├── auto-decrypt.cs / .md       # 批量解密伪装容器（宿主 + ZIP 信封 / 伪装 mp4）和加密压缩包（7z/RAR 分卷、tar 外壳）
 ├── calibre-backup.cs / .md     # calibre 书库备份（→百度网盘）
 ├── compress-media.cs / .md     # 图片/视频压缩
 ├── convert-media.cs            # 音频转 mp3、图片转 png/jpg

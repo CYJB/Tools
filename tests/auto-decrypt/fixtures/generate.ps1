@@ -14,6 +14,8 @@
 #   envelope/nested.pdf   宿主 + AES-256 信封，信封里装着一个加密 7z（级联解密用）
 #   volumes/              7z 分卷（标准命名，未加密 / 加密 + 加密文件名）
 #   renamed/              同一组加密分卷改名成 folder.001.txt / folder.002.txt
+#   tar/                  第一层无密码的 tar，里面装着加密的 7z 分卷（级联解）
+#   disguise/             伪装成 mp4 的容器：ZIP64 的 ZIP、各装一卷的两份 mp4、尾部拼接的 RAR
 
 $ErrorActionPreference = 'Stop'
 
@@ -87,6 +89,123 @@ function Write-Polyglot {
 	[Array]::Copy($HostBytes, 0, $output, 0, $hostLength)
 	[Array]::Copy($zip, 0, $output, $hostLength, $zip.Length)
 	[Array]::Copy($trailer, 0, $output, $hostLength + $zip.Length, $trailer.Length)
+	New-Dir (Split-Path -Parent $OutPath)
+	[IO.File]::WriteAllBytes($OutPath, $output)
+}
+
+# ── 伪装成 mp4 的工具函数 ────────────────────────────────────────────────────
+# 下载站把压缩包伪装成视频的做法：mp4 的 box 结构完整（播放器能解析），压缩包接在 box 后面，
+# 包尾再补一段垃圾和一个空的 mdat box。这样 WinRAR / 7-Zip 能找到包，播放器也不至于报错。
+
+# 一个「像 mp4」的宿主：ftyp + free + 一段 mdat（4 KB 的假视频数据）。
+function New-Mp4Host {
+	$stream = New-Object System.IO.MemoryStream
+	[byte[]]$ftyp = [Text.Encoding]::ASCII.GetBytes('ftypisom') + [byte[]](0, 0, 2, 0) +
+		[Text.Encoding]::ASCII.GetBytes('isomiso2avc1mp41')
+	[byte[]]$ftypBox = [BitConverter]::GetBytes([uint32](8 + $ftyp.Length)) + $ftyp
+	[byte[]]$freeBox = [BitConverter]::GetBytes([uint32]8) + [Text.Encoding]::ASCII.GetBytes('free')
+	[byte[]]$video = New-Object byte[] 4096
+	[byte[]]$mdatBox = [BitConverter]::GetBytes([uint32](8 + $video.Length)) + [Text.Encoding]::ASCII.GetBytes('mdat')
+	foreach ($box in @($ftypBox, $freeBox, $mdatBox, $video)) {
+		$stream.Write($box, 0, $box.Length)
+	}
+	[byte[]]$result = $stream.ToArray()
+	$stream.Dispose()
+	return $result
+}
+
+# 包尾的垃圾 + 空的 mdat box（真的文件里是十几 KB 的哈希说明，这里用小一点）。
+function New-DisguiseTrailer {
+	[byte[]]$junk = New-Object byte[] 64
+	[byte[]]$emptyMdat = [byte[]](0, 0, 0, 8) + [Text.Encoding]::ASCII.GetBytes('mdat')
+	return [byte[]]($junk + $emptyMdat)
+}
+
+# 把中央目录改写成 ZIP64 形态：条目大小换占位值 0xFFFFFFFF，真实大小放进 ZIP64 扩展字段。
+function New-Zip64CentralDirectory {
+	param([byte[]]$Zip, [int]$Count, [int]$Offset)
+	$stream = New-Object System.IO.MemoryStream
+	[int]$p = $Offset
+	for ([int]$n = 0; $n -lt $Count; $n++) {
+		if (-not ($Zip[$p] -eq 0x50 -and $Zip[$p + 1] -eq 0x4B -and $Zip[$p + 2] -eq 1 -and $Zip[$p + 3] -eq 2)) {
+			throw "中央目录结构不对（偏移 $p）"
+		}
+		[uint32]$uncompressed = [BitConverter]::ToUInt32($Zip, $p + 24)
+		[uint32]$compressed = [BitConverter]::ToUInt32($Zip, $p + 20)
+		[int]$nameLength = [BitConverter]::ToUInt16($Zip, $p + 28)
+		[int]$extraLength = [BitConverter]::ToUInt16($Zip, $p + 30)
+		[int]$entryComment = [BitConverter]::ToUInt16($Zip, $p + 32)
+		[byte[]]$header = New-Object byte[] 46
+		[Array]::Copy($Zip, $p, $header, 0, 46)
+		[Array]::Copy([BitConverter]::GetBytes([uint32]::MaxValue), 0, $header, 20, 4)
+		[Array]::Copy([BitConverter]::GetBytes([uint32]::MaxValue), 0, $header, 24, 4)
+		[Array]::Copy([BitConverter]::GetBytes([uint16]($extraLength + 20)), 0, $header, 30, 2)
+		$stream.Write($header, 0, 46)
+		$stream.Write($Zip, $p + 46, $nameLength + $extraLength + $entryComment)
+		# ZIP64 扩展字段：未压缩大小 + 压缩后大小（顺序按 ZIP 规范）
+		[byte[]]$extra = [BitConverter]::GetBytes([uint16]1) + [BitConverter]::GetBytes([uint16]16) +
+			[BitConverter]::GetBytes([uint64]$uncompressed) + [BitConverter]::GetBytes([uint64]$compressed)
+		$stream.Write($extra, 0, $extra.Length)
+		$p += 46 + $nameLength + $extraLength + $entryComment
+	}
+	[byte[]]$result = $stream.ToArray()
+	$stream.Dispose()
+	return $result
+}
+
+# ZIP64 的「记录 + 定位器 + 经典 EOCD + 注释」：经典 EOCD 里的条目数/大小/偏移全是占位值，
+# 真正的值在 76 字节前的 ZIP64 记录里，而且记录里的偏移也是 ZIP 内部相对偏移。
+function New-Zip64Tail {
+	param([byte[]]$Comment, [int]$Entries, [int]$CdSize, [int]$CdOffset)
+	[byte[]]$record = New-Object byte[] 56
+	[Array]::Copy([BitConverter]::GetBytes([uint32]0x06064B50), 0, $record, 0, 4)
+	[Array]::Copy([BitConverter]::GetBytes([uint64]44), 0, $record, 4, 8)
+	[Array]::Copy([BitConverter]::GetBytes([uint16]45), 0, $record, 12, 2)
+	[Array]::Copy([BitConverter]::GetBytes([uint16]45), 0, $record, 14, 2)
+	[Array]::Copy([BitConverter]::GetBytes([uint64]$Entries), 0, $record, 24, 8)
+	[Array]::Copy([BitConverter]::GetBytes([uint64]$Entries), 0, $record, 32, 8)
+	[Array]::Copy([BitConverter]::GetBytes([uint64]$CdSize), 0, $record, 40, 8)
+	[Array]::Copy([BitConverter]::GetBytes([uint64]$CdOffset), 0, $record, 48, 8)
+	[byte[]]$locator = New-Object byte[] 20
+	[Array]::Copy([BitConverter]::GetBytes([uint32]0x07064B50), 0, $locator, 0, 4)
+	[Array]::Copy([BitConverter]::GetBytes([uint64]($CdOffset + $CdSize)), 0, $locator, 8, 8)
+	[Array]::Copy([BitConverter]::GetBytes([uint32]1), 0, $locator, 16, 4)
+	[byte[]]$eocd = New-Object byte[] 22
+	[Array]::Copy([BitConverter]::GetBytes([uint32]0x06054B50), 0, $eocd, 0, 4)
+	[Array]::Copy([BitConverter]::GetBytes([uint16]0xFFFF), 0, $eocd, 8, 2)
+	[Array]::Copy([BitConverter]::GetBytes([uint16]0xFFFF), 0, $eocd, 10, 2)
+	[Array]::Copy([BitConverter]::GetBytes([uint32]::MaxValue), 0, $eocd, 12, 4)
+	[Array]::Copy([BitConverter]::GetBytes([uint32]::MaxValue), 0, $eocd, 16, 4)
+	[Array]::Copy([BitConverter]::GetBytes([uint16]$Comment.Length), 0, $eocd, 20, 2)
+	return [byte[]]($record + $locator + $eocd + $Comment)
+}
+
+# 宿主 mp4 + ZIP64 的 ZIP + 尾部垃圾，拼成一个伪装 mp4。
+function Write-Zip64Disguise {
+	param([string]$ZipPath, [string]$OutPath, [byte[]]$Trailer, [string]$Comment = 'zip64 disguise fixture')
+	[byte[]]$zip = [IO.File]::ReadAllBytes($ZipPath)
+	[int]$eocd = -1
+	for ([int]$i = $zip.Length - 22; $i -ge 0; $i--) {
+		if ($zip[$i] -eq 0x50 -and $zip[$i + 1] -eq 0x4B -and $zip[$i + 2] -eq 5 -and $zip[$i + 3] -eq 6) {
+			$eocd = $i
+			break
+		}
+	}
+	if ($eocd -lt 0) { throw "找不到 EOCD：$ZipPath" }
+	[int]$count = [BitConverter]::ToUInt16($zip, $eocd + 10)
+	[int]$cdOffset = [BitConverter]::ToUInt32($zip, $eocd + 16)
+	[byte[]]$cd = New-Zip64CentralDirectory -Zip $zip -Count $count -Offset $cdOffset
+	[byte[]]$tail = New-Zip64Tail -Comment ([Text.Encoding]::UTF8.GetBytes($Comment)) -Entries $count `
+		-CdSize $cd.Length -CdOffset $cdOffset
+	[byte[]]$mp4 = New-Mp4Host
+	$stream = New-Object System.IO.MemoryStream
+	$stream.Write($mp4, 0, $mp4.Length)
+	$stream.Write($zip, 0, $cdOffset)
+	$stream.Write($cd, 0, $cd.Length)
+	$stream.Write($tail, 0, $tail.Length)
+	$stream.Write($Trailer, 0, $Trailer.Length)
+	[byte[]]$output = $stream.ToArray()
+	$stream.Dispose()
 	New-Dir (Split-Path -Parent $OutPath)
 	[IO.File]::WriteAllBytes($OutPath, $output)
 }
@@ -192,6 +311,138 @@ try {
 		[string]$index = $_.Name.Split('.')[-1]
 		Copy-Item $_.FullName (Join-Path $renamed "folder.$index.txt")
 	}
+
+	# ── tar 外壳：第一层无密码，里层是加密的 7z 分卷 ────────────────────────
+	# 站点用 tar 打包分卷（下载器见到 .tar 就不会按 .001 / .002 自动拼卷），打开后才是加密的 7z，
+	# 正好是「第一层无密码、第二层要密码」的形态；级联解应该一路解到文件。
+	[string]$tarDir = Join-Path $here 'tar'
+	if (Test-Path $tarDir) { Remove-Item $tarDir -Recurse -Force }
+	New-Dir $tarDir
+	Push-Location (Join-Path $here 'volumes')
+	try {
+		Invoke-SevenZip -Arguments (@('a', '-ttar', (Join-Path $tarDir 'volumes.tar'),
+			'secret.7z.001', 'secret.7z.002') + $stamp)
+	}
+	finally { Pop-Location }
+
+	# ── 伪装成 mp4 的容器 ──────────────────────────────────────────────────
+	[string]$disguise = Join-Path $here 'disguise'
+	if (Test-Path $disguise) { Remove-Item $disguise -Recurse -Force }
+	New-Dir $disguise
+	[byte[]]$disguiseTrailer = New-DisguiseTrailer
+	[string]$comment = "SHA-256 Hash of 'readme.txt':`n5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c`nTimestamp '2026-11-24 02:42:45'"
+
+	# 一个 ZIP64 的 ZIP：成员是 DEFLATE 压缩的，偏移保持 ZIP 内部相对偏移
+	[string]$zip64 = Join-Path $work 'env64.zip'
+	Push-Location $src
+	try {
+		Invoke-SevenZip -Arguments (@('a', '-tzip', '-mx=9', $zip64, 'readme.txt', 'docs\second.txt') + $stamp)
+	}
+	finally { Pop-Location }
+	Write-Zip64Disguise -ZipPath $zip64 -OutPath (Join-Path $disguise 'mp4-zip64.mp4') `
+		-Trailer $disguiseTrailer -Comment $comment
+
+	# 两份 mp4 各装一卷：解出来的两个文件是同一个 7z 的 001 / 002，
+	# 其中 001 的名字被改成了 231867.7z.00<山>1（站点防止下载器按扩展名拼卷的写法）
+	[string]$splitSource = Join-Path $work 'split'
+	New-Dir $splitSource
+	Push-Location $vol
+	try {
+		Invoke-SevenZip -Arguments (@('a', '-t7z', '-mx=0', '-v4k', (Join-Path $splitSource '231867.7z'),
+			'readme.txt', 'notes.txt', 'extra.txt') + $stamp)
+	}
+	finally { Pop-Location }
+	[string[]]$parts = @(Get-ChildItem $splitSource -Filter '231867.7z.*' | Sort-Object Name | ForEach-Object { $_.FullName })
+	if ($parts.Count -ne 2) {
+		throw "分卷数量不是 2（$($parts.Count)），-v4k 的切分结果变了"
+	}
+	[string]$disguisedName = '231867.7z.00' + [char]0x5C71 + '1'
+	Copy-Item $parts[0] (Join-Path $work $disguisedName)
+	Copy-Item $parts[1] (Join-Path $work '231867.7z.002')
+	foreach ($item in @(
+		@{ Member = $disguisedName; Out = 'split-001.mp4' },
+		@{ Member = '231867.7z.002'; Out = 'split-002.mp4' }
+	)) {
+		[string]$zipPath = Join-Path $work ($item.Out + '.zip')
+		Push-Location $work
+		try {
+			Invoke-SevenZip -Arguments (@('a', '-tzip', '-mx=9', $zipPath, $item.Member) + $stamp)
+		}
+		finally { Pop-Location }
+		Write-Zip64Disguise -ZipPath $zipPath -OutPath (Join-Path $disguise $item.Out) `
+			-Trailer $disguiseTrailer -Comment $comment
+	}
+
+	# ── 伪装成 mp4 的 RAR（需要 WinRAR 的 Rar.exe，找不到就跳过）────────────────
+	[string]$rar = @(
+		(Get-Command Rar.exe -ErrorAction SilentlyContinue).Source,
+		'C:\Program Files\WinRAR\Rar.exe'
+	) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+	if ($rar) {
+		[string]$rarSource = Join-Path $work 'rar'
+		New-Dir $rarSource
+		Write-Text (Join-Path $rarSource 'note.txt') 'rar payload text'
+		Push-Location $rarSource
+		try {
+			& $rar a -idq -ma5 -tsm- -tsc- -tsa- 'payload.rar' 'note.txt'
+			if ($LASTEXITCODE -ne 0) { throw "Rar 失败（退出码 $LASTEXITCODE）" }
+		}
+		finally { Pop-Location }
+		[byte[]]$rarBytes = [IO.File]::ReadAllBytes((Join-Path $rarSource 'payload.rar'))
+		[IO.File]::WriteAllBytes((Join-Path $disguise 'mp4-rar.mp4'),
+			[byte[]]((New-Mp4Host) + $rarBytes + $disguiseTrailer))
+	}
+	else {
+		Write-Host '没找到 Rar.exe，跳过 disguise/mp4-rar.mp4（已提交的夹具不受影响）'
+	}
+
+	# ── ZipCrypto（传统 PKZIP 加密）────────────────────────────────────────
+	# 第一个成员 STORED，第二个成员 DEFLATE（ZipCrypto 只是换掉数据的加密方式，压缩方法照旧）。
+	[string]$cryptoPassword = 'ZipCrypto-Fix'
+	[string]$cryptoZip = Join-Path $work 'crypto.zip'
+	Push-Location $src
+	try {
+		Invoke-SevenZip -Arguments (@('a', '-tzip', '-mx=0', '-mem=ZipCrypto', "-p$cryptoPassword", $cryptoZip,
+			'readme.txt') + $stamp)
+		Invoke-SevenZip -Arguments (@('a', '-tzip', '-mx=9', '-mem=ZipCrypto', "-p$cryptoPassword", $cryptoZip,
+			'docs\big.txt') + $stamp)
+	}
+	finally { Pop-Location }
+	[string]$cryptoDir = Join-Path $here 'zipcrypto'
+	if (Test-Path $cryptoDir) { Remove-Item $cryptoDir -Recurse -Force }
+	New-Dir $cryptoDir
+	Copy-Item $cryptoZip (Join-Path $cryptoDir 'zipcrypto.zip') -Force
+
+	# ── ZIP 分卷：外壳是 ZipCrypto，里面装的是「被切成两段的 zip」──────────────
+	# 真实来源就是这样：一个 zip 切成 .001 / .002，再各塞进一个加密外壳里。
+	[string]$innerZip = Join-Path $work 'inner.zip'
+	Push-Location $src
+	try {
+		Invoke-SevenZip -Arguments (@('a', '-tzip', '-mx=9', '-mem=ZipCrypto', "-p$cryptoPassword", $innerZip,
+			'readme.txt', 'docs\second.txt') + $stamp)
+	}
+	finally { Pop-Location }
+	[string]$splitZipDir = Join-Path $work 'splitzip'
+	New-Dir $splitZipDir
+	[byte[]]$innerBytes = [IO.File]::ReadAllBytes($innerZip)
+	[int]$half = [int][Math]::Floor($innerBytes.Length / 2)
+	[byte[]]$firstHalf = New-Object byte[] $half
+	[byte[]]$secondHalf = New-Object byte[] ($innerBytes.Length - $half)
+	[Array]::Copy($innerBytes, 0, $firstHalf, 0, $half)
+	[Array]::Copy($innerBytes, $half, $secondHalf, 0, $secondHalf.Length)
+	[IO.File]::WriteAllBytes((Join-Path $splitZipDir 'parts.zip.001'), $firstHalf)
+	[IO.File]::WriteAllBytes((Join-Path $splitZipDir 'parts.zip.002'), $secondHalf)
+	[string]$outerZip = Join-Path $splitZipDir 'outer.zip'
+	Push-Location $splitZipDir
+	try {
+		Invoke-SevenZip -Arguments (@('a', '-tzip', '-mx=0', '-mem=ZipCrypto', "-p$cryptoPassword", $outerZip,
+			'parts.zip.001', 'parts.zip.002') + $stamp)
+	}
+	finally { Pop-Location }
+	[string]$splitZipOut = Join-Path $here 'splitzip'
+	if (Test-Path $splitZipOut) { Remove-Item $splitZipOut -Recurse -Force }
+	New-Dir $splitZipOut
+	Copy-Item $outerZip (Join-Path $splitZipOut 'outer.zip') -Force
 
 	Write-Host '生成完成：'
 	Get-ChildItem $here -Recurse -File | Sort-Object FullName | ForEach-Object {

@@ -1,12 +1,13 @@
 namespace AutoDecryptTests;
 
 /// <summary>
-/// 批量解密引擎：密码猜测、历史记录、级联、7z 分卷。
+/// 批量解密引擎：密码猜测、历史记录、级联、7z 分卷、ZipCrypto、ZIP 分卷。
 /// </summary>
 public sealed class EngineTests
 {
 	private const string Password256 = "Aes256-Fix";
 	private const string SevenZipPassword = "SevenZip-Fix";
+	private const string PasswordCrypto = "ZipCrypto-Fix";
 
 	/// <summary>命令行给的密码按顺序试，命中的记进历史。</summary>
 	[Fact]
@@ -212,6 +213,115 @@ public sealed class EngineTests
 		}
 	}
 
+	/// <summary>默认保留中间产物（<c>payload.7z</c> 还在，可以手动再解）。</summary>
+	[SevenZFact]
+	public async Task KeepsIntermediatesByDefault()
+	{
+		string workspace = TestPaths.NewWorkspace("engine-keep");
+		try
+		{
+			TestPaths.CopyFixture(workspace, "envelope/nested.pdf");
+			AutoDecryptReport report = await RunAsync(workspace, new PasswordBook(),
+				[Password256, SevenZipPassword], depth: 2);
+
+			Assert.Equal(2, report.Succeeded);
+			Assert.Equal(0, report.Cleaned);
+			Assert.True(File.Exists(Path.Combine(workspace, "_out", "nested", "payload.7z")));
+		}
+		finally
+		{
+			TestPaths.Cleanup(workspace);
+		}
+	}
+
+	/// <summary>
+	/// 开了 <c>CleanIntermediates</c>：解出下一层之后就把上一层那个加密容器删掉，源文件不动。
+	/// </summary>
+	[SevenZFact]
+	public async Task DeletesIntermediatesAfterNextLayerSucceeds()
+	{
+		string workspace = TestPaths.NewWorkspace("engine-clean");
+		try
+		{
+			string source = TestPaths.CopyFixture(workspace, "envelope/nested.pdf");
+			AutoDecryptReport report = await RunAsync(workspace, new PasswordBook(),
+				[Password256, SevenZipPassword], depth: 2, clean: true);
+
+			Assert.Equal(2, report.Succeeded);
+			Assert.Equal(1, report.Cleaned);
+			// 中间产物没了，最终内容在；源文件必须还在。
+			Assert.False(File.Exists(Path.Combine(workspace, "_out", "nested", "payload.7z")));
+			Assert.Equal("nested inner payload",
+				File.ReadAllText(Path.Combine(workspace, "_out", "nested", "payload", "inner.txt")));
+			Assert.True(File.Exists(source));
+		}
+		finally
+		{
+			TestPaths.Cleanup(workspace);
+		}
+	}
+
+	/// <summary>下一层没解成功时不能删它的输入，否则换个密码就得从头再来。</summary>
+	[SevenZFact]
+	public async Task KeepsIntermediatesWhenNextLayerFails()
+	{
+		string workspace = TestPaths.NewWorkspace("engine-clean-fail");
+		try
+		{
+			TestPaths.CopyFixture(workspace, "envelope/nested.pdf");
+			// 只给信封的密码，里层 7z 解不开。
+			AutoDecryptReport report = await RunAsync(workspace, new PasswordBook(), [Password256],
+				depth: 2, clean: true);
+
+			Assert.Equal(1, report.Succeeded);
+			Assert.Equal(1, report.Failed);
+			Assert.Equal(0, report.Cleaned);
+			Assert.True(File.Exists(Path.Combine(workspace, "_out", "nested", "payload.7z")));
+		}
+		finally
+		{
+			TestPaths.Cleanup(workspace);
+		}
+	}
+
+	/// <summary>三层套娃开清理：最后只剩叶子文件，中间那两层的 .7z 都被删掉。</summary>
+	[SevenZFact]
+	public async Task CleansWholeCascadeChain()
+	{
+		string workspace = TestPaths.NewWorkspace("engine-clean-chain");
+		try
+		{
+			string build = Path.Combine(workspace, "build");
+			Directory.CreateDirectory(build);
+			File.WriteAllText(Path.Combine(build, "leaf.txt"), "nested leaf");
+			foreach ((string archive, string member) in new[]
+			{
+				("level3.7z", "leaf.txt"),
+				("level2.7z", "level3.7z"),
+				("level1.7z", "level2.7z"),
+			})
+			{
+				(int exitCode, string output) = TestPaths.Run(TestPaths.SevenZPath!,
+					["a", archive, member, "-mx=0", "-mtm=off", "-mtc=off", "-mta=off"], build);
+				Assert.True(exitCode == 0, output);
+			}
+			File.Copy(Path.Combine(build, "level1.7z"), Path.Combine(workspace, "level1.7z"));
+
+			AutoDecryptReport report = await RunAsync(workspace, new PasswordBook(), [], depth: 0, clean: true);
+
+			Assert.Equal(3, report.Succeeded);
+			Assert.Equal(2, report.Cleaned);
+			Assert.Equal("nested leaf",
+				File.ReadAllText(Path.Combine(workspace, "_out", "level1", "level2", "level3", "leaf.txt")));
+			Assert.Empty(Directory.GetFiles(Path.Combine(workspace, "_out"), "*.7z", SearchOption.AllDirectories));
+			Assert.True(File.Exists(Path.Combine(workspace, "level1.7z")));
+		}
+		finally
+		{
+			TestPaths.Cleanup(workspace);
+		}
+	}
+
 	/// <summary>
 	/// 默认级联 5 层：三层套娃的 7z 会一直解到底，不用手动加 -d。
 	/// </summary>
@@ -251,9 +361,224 @@ public sealed class EngineTests
 		}
 	}
 
+	/// <summary>伪装成 mp4 的 ZIP64 容器：直接按 ZIP 解，成员落到以 mp4 名字命名的目录里。</summary>
+	[Fact]
+	public async Task DecryptsDisguisedMp4()
+	{
+		string workspace = TestPaths.NewWorkspace("engine-mp4");
+		try
+		{
+			TestPaths.CopyFixture(workspace, "disguise/mp4-zip64.mp4");
+			AutoDecryptReport report = await RunAsync(workspace, new PasswordBook(), []);
+
+			Assert.Equal(1, report.Succeeded);
+			Assert.Equal(0, report.Failed);
+			Assert.Contains("ZIP", report.Rows[0].Mechanism);
+			Assert.Equal("auto-decrypt fixture payload v1",
+				File.ReadAllText(Path.Combine(workspace, "_out", "mp4-zip64", "readme.txt")));
+			Assert.Equal("second member",
+				File.ReadAllText(Path.Combine(workspace, "_out", "mp4-zip64", "docs", "second.txt")));
+		}
+		finally
+		{
+			TestPaths.Cleanup(workspace);
+		}
+	}
+
+	/// <summary>
+	/// 两个伪装 mp4 各装一卷、解出来落在两个目录里，而且第一卷的名字被改成了夹汉字的写法。
+	/// 级联要把它们跨目录凑成一组、按序号拼起来，再解出真正的内容。
+	/// </summary>
+	[SevenZFact]
+	public async Task MergesVolumePartsFromSeparateDisguisedMp4()
+	{
+		string workspace = TestPaths.NewWorkspace("engine-mp4-split");
+		try
+		{
+			TestPaths.CopyFixture(workspace, "disguise/split-001.mp4");
+			TestPaths.CopyFixture(workspace, "disguise/split-002.mp4");
+			AutoDecryptReport report = await RunAsync(workspace, new PasswordBook(), [], depth: 2);
+
+			// 两个 mp4 + 拼回来再解的那一层。
+			Assert.Equal(3, report.Succeeded);
+			Assert.Equal(0, report.Failed);
+			Assert.Contains(report.Rows, row => row.Source.Contains("2 个分卷", StringComparison.Ordinal));
+			string output = Path.Combine(workspace, "_out", "231867");
+			Assert.Equal("volume payload one", File.ReadAllText(Path.Combine(output, "readme.txt")));
+			Assert.Equal("extra " + new string('y', 3000), File.ReadAllText(Path.Combine(output, "extra.txt")));
+		}
+		finally
+		{
+			TestPaths.Cleanup(workspace);
+		}
+	}
+
+	/// <summary>伪装成 mp4 的 RAR：从签名处截出来再交给 7z，尾部那段垃圾不影响解压。</summary>
+	[SevenZFact]
+	public async Task DecryptsDisguisedRarMp4()
+	{
+		string workspace = TestPaths.NewWorkspace("engine-mp4-rar");
+		try
+		{
+			TestPaths.CopyFixture(workspace, "disguise/mp4-rar.mp4");
+			AutoDecryptReport report = await RunAsync(workspace, new PasswordBook(), []);
+
+			Assert.Equal(1, report.Succeeded);
+			Assert.Equal("RAR（尾部拼接）", report.Rows[0].Mechanism);
+			Assert.Equal("rar payload text",
+				File.ReadAllText(Path.Combine(workspace, "_out", "mp4-rar", "note.txt")));
+		}
+		finally
+		{
+			TestPaths.Cleanup(workspace);
+		}
+	}
+
+	/// <summary>传统 ZipCrypto：按候选密码解出来，命中的记进历史。</summary>
+	[Fact]
+	public async Task DecryptsZipCryptoWithPassword()
+	{
+		string workspace = TestPaths.NewWorkspace("engine-zipcrypto");
+		try
+		{
+			TestPaths.CopyFixture(workspace, "zipcrypto/zipcrypto.zip");
+			PasswordBook book = new();
+			AutoDecryptReport report = await RunAsync(workspace, book, ["not-it", PasswordCrypto]);
+
+			Assert.Equal(1, report.Succeeded);
+			Assert.Equal(1, report.Remembered);
+			Assert.Equal(PasswordCrypto, book.History[0]);
+			Assert.Contains("ZipCrypto", report.Rows[0].Mechanism);
+			Assert.Equal("auto-decrypt fixture payload v1",
+				File.ReadAllText(Path.Combine(workspace, "_out", "zipcrypto", "readme.txt")));
+			Assert.Equal(new string('A', 2000),
+				File.ReadAllText(Path.Combine(workspace, "_out", "zipcrypto", "docs", "big.txt")));
+		}
+		finally
+		{
+			TestPaths.Cleanup(workspace);
+		}
+	}
+
+	/// <summary>
+	/// ZipCrypto 外壳里装着「被切成两段的 zip」：先解外壳拿到分卷，再把分卷拼起来当普通 ZIP 解一层。
+	/// 线上常见的 <c>M6.zip</c> 就是这种套法（外壳 + 分卷 + 里面还有一层 7z）。
+	/// </summary>
+	[Fact]
+	public async Task CascadesThroughZipCryptoIntoSplitZip()
+	{
+		string workspace = TestPaths.NewWorkspace("engine-splitzip");
+		try
+		{
+			TestPaths.CopyFixture(workspace, "splitzip/outer.zip");
+			AutoDecryptReport report = await RunAsync(workspace, new PasswordBook(), [PasswordCrypto], depth: 2);
+
+			Assert.Equal(2, report.Succeeded);
+			Assert.Equal(0, report.Failed);
+			Assert.Contains(report.Rows, row => row.Mechanism.Contains("ZIP 分卷", StringComparison.Ordinal));
+			string output = Path.Combine(workspace, "_out", "outer", "parts");
+			Assert.Equal("auto-decrypt fixture payload v1", File.ReadAllText(Path.Combine(output, "readme.txt")));
+			Assert.Equal("second member", File.ReadAllText(Path.Combine(output, "docs", "second.txt")));
+		}
+		finally
+		{
+			TestPaths.Cleanup(workspace);
+		}
+	}
+
+	/// <summary>
+	/// 开清理后，分卷这种「一个单位多个输入」的情况也要删干净：解出里层内容后两卷都不留。
+	/// </summary>
+	[Fact]
+	public async Task DeletesSplitZipPartsAfterMerging()
+	{
+		string workspace = TestPaths.NewWorkspace("engine-splitzip-clean");
+		try
+		{
+			TestPaths.CopyFixture(workspace, "splitzip/outer.zip");
+			AutoDecryptReport report = await RunAsync(workspace, new PasswordBook(), [PasswordCrypto],
+				depth: 2, clean: true);
+
+			Assert.Equal(2, report.Succeeded);
+			Assert.Equal(2, report.Cleaned);
+			Assert.False(File.Exists(Path.Combine(workspace, "_out", "outer", "parts.zip.001")));
+			Assert.False(File.Exists(Path.Combine(workspace, "_out", "outer", "parts.zip.002")));
+			Assert.Equal("auto-decrypt fixture payload v1",
+				File.ReadAllText(Path.Combine(workspace, "_out", "outer", "parts", "readme.txt")));
+			Assert.True(File.Exists(Path.Combine(workspace, "outer.zip")));
+		}
+		finally
+		{
+			TestPaths.Cleanup(workspace);
+		}
+	}
+
+	/// <summary>
+	/// 第一层是 tar（本身没密码）、里层是加密的 7z 分卷：把 tar 摊开之后靠级联把分卷解出来。
+	/// </summary>
+	[SevenZFact]
+	public async Task CascadesThroughTarIntoEncryptedVolumes()
+	{
+		string workspace = TestPaths.NewWorkspace("engine-tar");
+		try
+		{
+			string source = TestPaths.CopyFixture(workspace, "tar/volumes.tar");
+			PasswordBook book = new();
+			AutoDecryptReport report = await RunAsync(workspace, book, [SevenZipPassword]);
+
+			Assert.Equal(2, report.Succeeded);
+			Assert.Equal(0, report.Failed);
+			Assert.Equal(1, report.Remembered);
+			// tar 那一层不需要密码，也不该把候选密码记在它头上。
+			Assert.Equal("tar", report.Rows[0].Mechanism);
+			Assert.Equal("（无需密码）", report.Rows[0].Password);
+			Assert.Equal(SevenZipPassword, report.Rows[1].Password);
+			Assert.Equal(SevenZipPassword, book.History[0]);
+			Assert.Equal("volume payload one",
+				File.ReadAllText(Path.Combine(workspace, "_out", "volumes", "secret", "readme.txt")));
+			Assert.True(File.Exists(source));
+		}
+		finally
+		{
+			TestPaths.Cleanup(workspace);
+		}
+	}
+
+	/// <summary>
+	/// tar 套在 ZIP 里（外层 zip 无密码、里层 tar 里的 7z 有密码）：级联时也要认得出 tar，
+	/// 否则 tar 摊不开，里面的分卷永远解不到。
+	/// </summary>
+	[SevenZFact]
+	public async Task CascadesThroughZipIntoTar()
+	{
+		string workspace = TestPaths.NewWorkspace("engine-zip-tar");
+		try
+		{
+			string build = Path.Combine(workspace, "build");
+			Directory.CreateDirectory(build);
+			File.Copy(TestPaths.Fixture("tar/volumes.tar"), Path.Combine(build, "volumes.tar"));
+			(int exitCode, string output) = TestPaths.Run(TestPaths.SevenZPath!,
+				["a", "-tzip", "-mx=0", "outer.zip", "volumes.tar", "-mtm=off", "-mtc=off", "-mta=off"], build);
+			Assert.True(exitCode == 0, output);
+			File.Copy(Path.Combine(build, "outer.zip"), Path.Combine(workspace, "outer.zip"));
+
+			AutoDecryptReport report = await RunAsync(workspace, new PasswordBook(), [SevenZipPassword]);
+
+			Assert.Equal(3, report.Succeeded);
+			Assert.Equal(0, report.Failed);
+			Assert.Contains(report.Rows, row => row.Mechanism == "tar");
+			Assert.Equal("volume payload one", File.ReadAllText(
+				Path.Combine(workspace, "_out", "outer", "volumes", "secret", "readme.txt")));
+		}
+		finally
+		{
+			TestPaths.Cleanup(workspace);
+		}
+	}
+
 	/// <summary>跑一次引擎，depth 为 0 时用默认值。</summary>
 	private static Task<AutoDecryptReport> RunAsync(string workspace, PasswordBook book,
-		IReadOnlyList<string> passwords, int depth = 0)
+		IReadOnlyList<string> passwords, int depth = 0, bool clean = false)
 	{
 		AutoDecryptEngine engine = new(book);
 		string output = Path.Combine(workspace, "_out");
@@ -265,12 +590,14 @@ public sealed class EngineTests
 				OutputDirectory = output,
 				MaxDepth = depth,
 				Passwords = passwords,
+				CleanIntermediates = clean,
 			})
 			: engine.RunAsync(new AutoDecryptOptions
 			{
 				Directory = workspace,
 				OutputDirectory = output,
 				Passwords = passwords,
+				CleanIntermediates = clean,
 			});
 	}
 }

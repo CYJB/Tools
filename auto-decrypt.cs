@@ -69,6 +69,10 @@ sealed class DecryptCommand : AsyncCommand<DecryptCommand.Settings>
 		[CommandOption("-d|--depth <N>")]
 		public int? Depth { get; init; }
 
+		[Description("下一层解成功后就删掉中间的加密产物（源文件不动），省磁盘。")]
+		[CommandOption("--clean-intermediates")]
+		public bool CleanIntermediates { get; init; }
+
 		[Description("只识别加密方式和结构，不落盘。")]
 		[CommandOption("--dry-run")]
 		public bool DryRun { get; init; }
@@ -101,7 +105,8 @@ sealed class DecryptCommand : AsyncCommand<DecryptCommand.Settings>
 		AnsiConsole.MarkupLine($"[green]输出目录：[/]{output.EscapeMarkup()}");
 		AnsiConsole.MarkupLine($"[green]密码候选：[/]{book.Candidates(explicitPasswords).Count} 个"
 			+ $"（命令行 {explicitPasswords.Count} 个，历史 {book.History.Count} 个）");
-		AnsiConsole.MarkupLine($"[green]级联层数：[/]{depth}{(settings.DryRun ? "（只识别，不落盘）" : "")}");
+		AnsiConsole.MarkupLine($"[green]级联层数：[/]{depth}{(settings.DryRun ? "（只识别，不落盘）" : "")}"
+			+ $"{(settings.CleanIntermediates ? "，解完下一层就删中间产物" : "")}");
 		AnsiConsole.WriteLine();
 
 		AutoDecryptEngine engine = new(book);
@@ -113,6 +118,7 @@ sealed class DecryptCommand : AsyncCommand<DecryptCommand.Settings>
 			MaxDepth = depth,
 			Passwords = explicitPasswords,
 			DryRun = settings.DryRun,
+			CleanIntermediates = settings.CleanIntermediates,
 		}, message => AnsiConsole.MarkupLine($"[grey]{message.EscapeMarkup()}[/]"), cancellationToken);
 
 		if (report.Rows.Count > 0)
@@ -149,6 +155,10 @@ sealed class DecryptCommand : AsyncCommand<DecryptCommand.Settings>
 		AnsiConsole.WriteLine();
 		AnsiConsole.MarkupLine($"成功 [green]{report.Succeeded}[/]，失败 [red]{report.Failed}[/]，"
 			+ $"跳过 [grey]{report.Skipped}[/]");
+		if (report.Cleaned > 0)
+		{
+			AnsiConsole.MarkupLine($"[green]已删掉 {report.Cleaned} 个中间产物[/]（源文件未动）");
+		}
 		if (report.Remembered > 0 && !settings.DryRun)
 		{
 			// 能解开的密码记进历史，下次不用再传。

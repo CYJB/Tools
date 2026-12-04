@@ -64,8 +64,10 @@ public static class Decryptors
 	public static IReadOnlyList<IDecryptor> All { get; } =
 	[
 		new ZipEnvelopeDecryptor(),
+		new SplitZipDecryptor(),
 		new SevenZipDecryptor(),
 		new RarDecryptor(),
+		new TarDecryptor(),
 	];
 
 	/// <summary>按探测结果挑一个。</summary>
@@ -73,7 +75,7 @@ public static class Decryptors
 }
 
 /// <summary>
-/// 宿主文件后面拼一个 ZIP 信封（也可能是普通 ZIP）：按 WinZip AES 解密成员。
+/// 宿主文件后面拼一个 ZIP 信封（也可能是普通 ZIP）：按 WinZip AES / ZipCrypto 解密成员。
 /// </summary>
 public sealed class ZipEnvelopeDecryptor : IDecryptor
 {
@@ -104,12 +106,60 @@ public sealed class ZipEnvelopeDecryptor : IDecryptor
 }
 
 /// <summary>
-/// 交给 7z 解压的容器（7z / RAR / 分卷），难点在于先把「不是一个普通文件」的情况拼成普通文件。
+/// 一组 ZIP 分卷（<c>名字.zip.001</c>、<c>.002</c>…）：按顺序拼成一条流再当普通 ZIP 解。
+/// </summary>
+/// <remarks>
+/// 有些站点把「一个 zip」切成几段、每段再单独塞进一个外壳里；拼出来的就是完整的 ZIP，
+/// 所以不需要先落盘成一个 GB 级的临时文件，直接在这条流上解析和解密。
+/// </remarks>
+public sealed class SplitZipDecryptor : IDecryptor
+{
+	/// <inheritdoc/>
+	public string Name(ArchiveProbe probe) => $"ZIP 分卷（{probe.Unit.Files.Count} 卷）";
+
+	/// <inheritdoc/>
+	public bool Match(ArchiveProbe probe) => probe.Kind == ContainerKind.SplitZip;
+
+	/// <inheritdoc/>
+	public Task<DecryptResult> RunAsync(ArchiveProbe probe, IReadOnlyList<string> passwords, string outputDir,
+		Action<string>? log, CancellationToken cancellationToken)
+	{
+		try
+		{
+			using ConcatenatedStream stream = new(probe.Unit.Files);
+			ZipEnvelope? envelope = ZipProbe.TryRead(stream, stream.Length);
+			if (envelope == null)
+			{
+				return Task.FromResult(DecryptResult.Fail("分卷拼起来不是完整的 ZIP（可能缺卷或卷序不对）"));
+			}
+			log?.Invoke($"分卷拼成 {stream.Length} 字节的 ZIP：{envelope.Describe()}");
+			ZipExtractResult result = ZipExtractor.Extract(envelope, stream, passwords, outputDir, log);
+			return Task.FromResult(DecryptResult.Ok(result.Password, result.Files));
+		}
+		catch (ZipPasswordException e)
+		{
+			return Task.FromResult(DecryptResult.Fail(e.Message, e.NeedsPassword));
+		}
+		catch (Exception e) when (e is not OperationCanceledException)
+		{
+			return Task.FromResult(DecryptResult.Fail(e.Message));
+		}
+	}
+}
+
+/// <summary>
+/// 交给 7z 解压的容器（7z / RAR / 分卷 / tar），难点在于先把「不是一个普通文件」的情况拼成普通文件。
 /// </summary>
 public abstract class SevenZBasedDecryptor : IDecryptor
 {
 	/// <summary>候选密码为空时用这个去试：7z 对不加密的包不校验密码，能过就说明不需要密码。</summary>
 	protected const string PlaceholderPassword = "-";
+
+	/// <summary>
+	/// 这种容器能不能带密码。tar 之类格式里根本没有加密字段，返回 false：不试候选密码，
+	/// 也不用再去问 7z「这个包加没加密」。
+	/// </summary>
+	protected virtual bool CanBeEncrypted => true;
 
 	/// <inheritdoc/>
 	public abstract string Name(ArchiveProbe probe);
@@ -124,8 +174,11 @@ public abstract class SevenZBasedDecryptor : IDecryptor
 		string? temporary = null;
 		try
 		{
-			string source = await PrepareAsync(probe, path => temporary = path, log, cancellationToken);
-			List<string> candidates = passwords.Count > 0 ? [.. passwords] : [PlaceholderPassword];
+			// 临时文件放在输出盘上（7z 分卷拼出来可能有几个 GB，放 %TEMP% 容易把系统盘撑爆）。
+			string staging = Path.GetDirectoryName(outputDir) ?? outputDir;
+			string source = await PrepareAsync(probe, staging, path => temporary = path, log, cancellationToken);
+			// tar 这种没有加密字段的容器只试一次占位密码：换密码重试是白费时间。
+			List<string> candidates = CanBeEncrypted && passwords.Count > 0 ? [.. passwords] : [PlaceholderPassword];
 			string? lastError = null;
 			string? used = null;
 			bool succeeded = false;
@@ -154,17 +207,18 @@ public abstract class SevenZBasedDecryptor : IDecryptor
 						log?.Invoke($"解压中断：{e.Message}");
 						break;
 					}
-					log?.Invoke($"用密码 {password} 解压失败：{e.Message}");
+					log?.Invoke(CanBeEncrypted
+						? $"用密码 {password} 解压失败：{e.Message}"
+						: $"解压失败：{e.Message}");
 				}
 			}
 			if (!succeeded)
 			{
-				return DecryptResult.Fail(lastError ?? "解压失败", passwords.Count == 0);
+				return DecryptResult.Fail(lastError ?? "解压失败", CanBeEncrypted && passwords.Count == 0);
 			}
 			// 确认包到底加没加密：不加密的包对任何密码都放行，不能把占位密码记进历史。
-			bool encrypted = used == PlaceholderPassword
-				? false
-				: await SevenZInspector.IsEncryptedAsync(source, used!, cancellationToken);
+			bool encrypted = CanBeEncrypted && used != PlaceholderPassword
+				&& await SevenZInspector.IsEncryptedAsync(source, used!, cancellationToken);
 			return DecryptResult.Ok(encrypted ? used : null, ListFiles(outputDir));
 		}
 		catch (Exception e) when (e is not OperationCanceledException)
@@ -181,7 +235,12 @@ public abstract class SevenZBasedDecryptor : IDecryptor
 	}
 
 	/// <summary>准备可以直接交给 7z 的单个文件，需要临时文件时通过回调交回所有权。</summary>
-	protected abstract Task<string> PrepareAsync(ArchiveProbe probe, Action<string> temporary,
+	/// <param name="probe">探测结果。</param>
+	/// <param name="staging">临时文件放哪个目录（输出目录的上一层，保证跟产物同一个盘）。</param>
+	/// <param name="temporary">交回临时文件路径，用完由调用方删除。</param>
+	/// <param name="log">日志。</param>
+	/// <param name="cancellationToken">取消令牌。</param>
+	protected abstract Task<string> PrepareAsync(ArchiveProbe probe, string staging, Action<string> temporary,
 		Action<string>? log, CancellationToken cancellationToken);
 
 	/// <summary>
@@ -244,9 +303,9 @@ public abstract class SevenZBasedDecryptor : IDecryptor
 	}
 
 	/// <summary>建一个临时文件路径。</summary>
-	protected static string CreateTemporaryPath(string extension)
+	protected static string CreateTemporaryPath(string extension, string staging)
 	{
-		return Path.Combine(Path.GetTempPath(), $"auto-decrypt-{Guid.NewGuid():N}{extension}");
+		return Path.Combine(staging, $"~auto-decrypt-{Guid.NewGuid():N}{extension}");
 	}
 }
 
@@ -267,12 +326,12 @@ public sealed class SevenZipDecryptor : SevenZBasedDecryptor
 	public override bool Match(ArchiveProbe probe) => probe.Kind == ContainerKind.SevenZip;
 
 	/// <inheritdoc/>
-	protected override async Task<string> PrepareAsync(ArchiveProbe probe, Action<string> temporary,
+	protected override async Task<string> PrepareAsync(ArchiveProbe probe, string staging, Action<string> temporary,
 		Action<string>? log, CancellationToken cancellationToken)
 	{
 		if (probe.SignatureOffset > 0)
 		{
-			string path = CreateTemporaryPath(".7z");
+			string path = CreateTemporaryPath(".7z", staging);
 			temporary(path);
 			await CopyRangeAsync(probe.FirstFile, probe.SignatureOffset, path, cancellationToken);
 			log?.Invoke($"从偏移 {probe.SignatureOffset} 截出 7z 主体");
@@ -287,7 +346,7 @@ public sealed class SevenZipDecryptor : SevenZBasedDecryptor
 		{
 			return probe.FirstFile;
 		}
-		string merged = CreateTemporaryPath(".7z");
+		string merged = CreateTemporaryPath(".7z", staging);
 		temporary(merged);
 		await ConcatAsync(probe.Unit.Files, merged, cancellationToken);
 		log?.Invoke($"把 {probe.Unit.Files.Count} 个分卷拼成临时 7z");
@@ -335,18 +394,45 @@ public sealed class RarDecryptor : SevenZBasedDecryptor
 	public override bool Match(ArchiveProbe probe) => probe.Kind == ContainerKind.Rar;
 
 	/// <inheritdoc/>
-	protected override async Task<string> PrepareAsync(ArchiveProbe probe, Action<string> temporary,
+	protected override async Task<string> PrepareAsync(ArchiveProbe probe, string staging, Action<string> temporary,
 		Action<string>? log, CancellationToken cancellationToken)
 	{
 		if (probe.SignatureOffset <= 0)
 		{
 			return probe.FirstFile;
 		}
-		string path = CreateTemporaryPath(".rar");
+		string path = CreateTemporaryPath(".rar", staging);
 		temporary(path);
 		await SevenZipDecryptor.CopyRangeAsync(probe.FirstFile, probe.SignatureOffset, path, cancellationToken);
 		log?.Invoke($"从偏移 {probe.SignatureOffset} 截出 RAR 主体");
 		return path;
+	}
+}
+
+/// <summary>
+/// tar：本身没有加密，只是把里面的文件原样摊出来。
+/// </summary>
+/// <remarks>
+/// 这类资源的第一层是个 tar（站点用它打包「分卷」，下载器见到 tar 就不会按扩展名自动拼卷），
+/// 真正的密码在里层，通常是 <c>553.7z.001</c> / <c>553.7z.002</c> 这样的 7z 分卷。解开 tar 之后，
+/// 里层的容器由引擎的级联接着解，所以认得出 tar 就等于支持「第一层无密码、第二层有密码」这种套法。
+/// </remarks>
+public sealed class TarDecryptor : SevenZBasedDecryptor
+{
+	/// <inheritdoc/>
+	public override string Name(ArchiveProbe probe) => "tar";
+
+	/// <inheritdoc/>
+	public override bool Match(ArchiveProbe probe) => probe.Kind == ContainerKind.Tar;
+
+	/// <inheritdoc/>
+	protected override bool CanBeEncrypted => false;
+
+	/// <inheritdoc/>
+	protected override Task<string> PrepareAsync(ArchiveProbe probe, string staging, Action<string> temporary,
+		Action<string>? log, CancellationToken cancellationToken)
+	{
+		return Task.FromResult(probe.FirstFile);
 	}
 }
 

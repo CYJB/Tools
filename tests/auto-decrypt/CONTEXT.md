@@ -14,8 +14,12 @@ dotnet test tests/auto-decrypt/AutoDecrypt.Tests.csproj
 ## 夹具
 
 `fixtures/` 下都是几 KB 的小文件，跟着仓库提交，用 `fixtures/generate.ps1` 可以重新生成
-（需要 PATH 上有 `7z`）。ZIP 的 AES 信封由 7-Zip 的 `-tzip -mem=AESxxx` 生成，是独立实现，
-不是拿被测代码自己造数据；脚本再按需要平移 ZIP 内部偏移，模拟三种真实布局。
+（需要 PATH 上有 `7z`；`disguise/mp4-rar.mp4` 还需要 WinRAR 的 `Rar.exe`，没有就跳过那一个）。
+ZIP 的 AES 信封由 7-Zip 的 `-tzip -mem=AESxxx` 生成，是独立实现，不是拿被测代码自己造数据；
+脚本再按需要平移 ZIP 内部偏移，模拟三种真实布局。`disguise/` 下的伪装 mp4 是脚本把 7-Zip 生成的
+普通 ZIP 改写成 ZIP64 形态（占位大小 + ZIP64 扩展字段 + ZIP64 记录/定位器）、再拼上假 mp4 宿主和
+尾部垃圾，这样几 KB 就能覆盖真实文件里那些「中央目录不在 `EOCD - cdSize` 上」的坑。
+`tar/volumes.tar` 就是 `7z a -ttar` 把 `volumes/secret.7z.00N` 打进去，对应「tar 外壳 + 加密分卷」的资源。
 
 | 夹具 | 覆盖点 |
 |:----:|--------|
@@ -27,6 +31,12 @@ dotnet test tests/auto-decrypt/AutoDecrypt.Tests.csproj
 | `volumes/plain.7z.001..002` | 未加密 7z 分卷（标准命名） |
 | `volumes/secret.7z.001..002` | 加密 + 加密文件名的 7z 分卷 |
 | `renamed/folder.001.txt..002.txt` | 改名后的分卷，必须先拼接才能解 |
+| `disguise/mp4-zip64.mp4` | 伪装 mp4 + ZIP64 的 ZIP：条目大小是占位值、EOCD 前有 76 字节的 ZIP64 尾巴 |
+| `disguise/split-001.mp4` / `split-002.mp4` | 两个伪装 mp4 各装一卷，解出来是同一个 7z 的 `231867.7z.00山1` / `231867.7z.002` |
+| `disguise/mp4-rar.mp4` | 伪装 mp4 + 尾部拼接的 RAR（签名后面还有垃圾） |
+| `tar/volumes.tar` | 第一层无密码的 tar，里面是加密的 7z 分卷（`553.tar` 那种资源的形态） |
+| `zipcrypto/zipcrypto.zip` | 传统 ZipCrypto：一个 STORED、一个 DEFLATE 成员 |
+| `splitzip/outer.zip` | ZipCrypto 外壳里装着「被切成两段的 zip」（外壳 + ZIP 分卷两级套） |
 
 ## 几个不明显的地方
 
@@ -34,12 +44,46 @@ dotnet test tests/auto-decrypt/AutoDecrypt.Tests.csproj
 `2 * 密钥长度 + 2` 字节（密钥 + MAC 密钥 + 2 字节口令校验）。写成「盐 + 8」会得到 24 字节密钥，
 口令校验必然对不上——`ZipEnvelopeTests.DerivesAesKeySizeFromSalt` 就是钉这个的。
 
+**ZipCrypto 的密钥更新走的是「不做取反」的 CRC32 查表。** `Crc32.Update` 是算文件完整性用的
+（先取反、算完再取反），ZipCrypto 要的是 `table[(key ^ value) & 0xFF] ^ (key >> 8)`，所以单独有个
+`Crc32.UpdateKey`；写错的话口令校验字节永远对不上。
+
 **偏移修正量统一按「实际中央目录位置 - EOCD 记录的位置」算。** 为 0 说明记的是绝对偏移，
 不为 0 说明记的是相对偏移；两者都对不上时（旧工具只给 EOCD 打了补丁）才退回按
 `PK\x03\x04` + 文件名字节物理扫描，`FallsBackToPhysicalScan` 覆盖这条兜底路径。
+
+**ZIP 分卷不落临时文件。** `ConcatenatedStream`（`RandomAccess` 按偏移读）把几卷接成一条可定位的流，
+`ZipProbe.TryRead(Stream, length)` + `ZipExtractor.Extract(envelope, Stream, ...)` 直接在流上解析解密；
+测 `outer.zip` 的那条用例同时覆盖了「外壳解密 → 跨层分组 → 分卷拼接 → 再解一层」。
+
+**ZIP64 的中央目录不在 `EOCD - cdSize` 上。** 56 字节的 ZIP64 记录 + 20 字节的定位器夹在中央目录和
+EOCD 之间，所以候选位置多了一个 `EOCD - 76 - cdSize`；记录本身先按「就在定位器前面」找，再退回定位器
+里记的偏移（那个偏移可能是相对 ZIP 起点的）。`ReadsZip64DisguisedMp4` 钉的是这条路径。
+
+**级联要按层分组，不能一个单位解完就往下解。** 伪装 mp4 各装一卷时，两卷解出来落在两个不同的输出
+目录里，只有把这一层的产物都收齐、跨目录成组（`Group(..., crossDirectories: true)`）才能拼回完整的
+7z；`MergesVolumePartsFromSeparateDisguisedMp4` 覆盖这个场景。
+
+**tar 的 magic 在文件头第 257 字节处，而且它不试密码。** POSIX ustar 和 GNU tar 的 `ustar` 都在 257，
+所以探测要读 272 字节；`ProbesTarShell` 钉的就是「装着 7z 的 tar 不能被当成尾部拼接的 7z」。
+tar 没有加密字段，`TarDecryptor` 把 `CanBeEncrypted` 关掉，只解一次、报告里写「（无需密码）」，
+密码留给里层的 7z 分卷；`CascadesThroughTarIntoEncryptedVolumes` 走完整链路，
+`CascadesThroughZipIntoTar` 覆盖「外层 ZIP 里套 tar」时 `ProbablyContainer` 也要认得出 tar。
+
+**删中间产物是按「这一层解成功就删它自己的输入」实现的。** `CleanIntermediates` 打开时，深度 > 0 的
+单位一成功就删掉 `unit.Files`（它就是这一层的容器；各层单位对文件是划分关系，不会误删别人还要用的），
+失败的单位不删，所以换密码能原地重试；源文件所在的第 0 层永远不碰。`DeletesIntermediatesAfterNextLayerSucceeds`、
+`KeepsIntermediatesWhenNextLayerFails`、`DeletesSplitZipPartsAfterMerging` 分别钉这三条。
 
 **需要 7z 的用例用 `[SevenZFact]`。** 没装 7z 时它把 `Skip` 写上而不是失败——分卷、RAR 的
 解压本来就是调外部 7z 完成的，缺工具不是代码的问题。
 
 **命令行用例只构建一次。** `ToolBuilder` 用锁 + 静态缓存，`dotnet build` 的耗时只付一次；
 构建失败时把编译器输出拼进断言消息，方便区分「代码挂了」和「SDK 太旧」。
+
+**工作区带低完整性标签时，测试产物要放到工作区外。** 否则 `bin/` 里的 `testhost.exe` 会继承低完整性
+标签，启动时打不开父进程句柄（`Win32Exception (5): 拒绝访问`），整个测试运行中止。用：
+
+```powershell
+dotnet test tests/auto-decrypt/AutoDecrypt.Tests.csproj --artifacts-path "$env:TEMP\auto-decrypt-artifacts"
+```

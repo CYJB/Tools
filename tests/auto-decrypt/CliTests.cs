@@ -88,6 +88,34 @@ public sealed class CliTests
 		}
 	}
 
+	/// <summary>--clean-intermediates：中间那层容器解完就删掉，最终内容和源文件都还在。</summary>
+	[SevenZFact]
+	public void CleansIntermediates()
+	{
+		(string? tool, string log) = ToolBuilder.Get();
+		Assert.True(tool != null, log);
+		string workspace = TestPaths.NewWorkspace("cli-clean");
+		try
+		{
+			string source = TestPaths.CopyFixture(workspace, "envelope/nested.pdf");
+			string config = Path.Combine(workspace, "auto-decrypt.config.json");
+			string output = Path.Combine(workspace, "out");
+			(int exitCode, string text) = TestPaths.Run(tool!,
+				[workspace, "Aes256-Fix", "SevenZip-Fix", "-o", output, "--config", config,
+					"--clean-intermediates"], workspace);
+
+			Assert.True(exitCode == 0, text);
+			Assert.False(File.Exists(Path.Combine(output, "nested", "payload.7z")), text);
+			Assert.True(File.Exists(Path.Combine(output, "nested", "payload", "inner.txt")), text);
+			Assert.True(File.Exists(source), text);
+			Assert.Contains("已删掉 1 个中间产物", Flat(text));
+		}
+		finally
+		{
+			TestPaths.Cleanup(workspace);
+		}
+	}
+
 	/// <summary>把输出里的空白折叠成单个空格：Spectre 会按控制台宽度折行。</summary>
 	private static string Flat(string text)
 	{

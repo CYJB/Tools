@@ -52,6 +52,43 @@ public sealed class UnitScanTests
 		}
 	}
 
+	/// <summary>
+	/// 伪装 mp4 里解出来的两卷：001 的名字被改成夹了汉字的写法、两卷还落在不同目录里。
+	/// 只看同一目录分不出组，级联时必须允许跨目录合并。
+	/// </summary>
+	[Fact]
+	public void GroupsDisguisedVolumePartsAcrossDirectories()
+	{
+		string workspace = TestPaths.NewWorkspace("scan-disguised");
+		try
+		{
+			string first = Path.Combine(workspace, "one");
+			string second = Path.Combine(workspace, "two");
+			Directory.CreateDirectory(first);
+			Directory.CreateDirectory(second);
+			// 首卷必须带 7z 签名，否则不会被认成分卷。
+			string partOne = Path.Combine(first, "231867.7z.00\u5c711");
+			string partTwo = Path.Combine(second, "231867.7z.002");
+			File.Copy(TestPaths.Fixture("volumes/plain.7z.001"), partOne);
+			File.Copy(TestPaths.Fixture("volumes/plain.7z.002"), partTwo);
+
+			// 按目录分组时是两卷各自一个单位（各自解不出来）。
+			List<DecryptUnit> byDirectory = UnitScanner.Group([partOne, partTwo]);
+			Assert.Equal(2, byDirectory.Count);
+			Assert.All(byDirectory, u => Assert.False(u.IsVolumes));
+
+			List<DecryptUnit> unitGroup = UnitScanner.Group([partOne, partTwo], crossDirectories: true);
+			DecryptUnit unit = Assert.Single(unitGroup);
+			Assert.True(unit.IsVolumes);
+			Assert.Equal(partOne, unit.FirstFile);
+			Assert.Equal("231867", unit.BaseName);
+		}
+		finally
+		{
+			TestPaths.Cleanup(workspace);
+		}
+	}
+
 	/// <summary>缺首卷时不能当成分卷组，否则会去解一个不完整的包。</summary>
 	[Fact]
 	public void IgnoresVolumeGroupsWithoutFirstPart()
@@ -79,6 +116,7 @@ public sealed class UnitScanTests
 	[InlineData("book.001.txt", "book")]
 	[InlineData("book.7z.002", "book")]
 	[InlineData("a.b.c.zip", "a.b.c")]
+	[InlineData("231867.7z.00\u5c711", "231867")]
 	public void DerivesBaseName(string fileName, string expected)
 	{
 		Assert.Equal(expected, UnitScanner.BaseNameOf(fileName));
@@ -99,6 +137,19 @@ public sealed class UnitScanTests
 		});
 		Assert.Equal(ContainerKind.SevenZip, volumes.Kind);
 		Assert.Equal(0, volumes.SignatureOffset);
+	}
+
+	/// <summary>
+	/// tar 只是外壳：magic 在头部第 257 字节处（不是文件最开头），要认成 <see cref="ContainerKind.Tar"/>，
+	/// 不能因为里面装着 7z 就被当成「尾部拼接的 7z」。
+	/// </summary>
+	[Fact]
+	public void ProbesTarShell()
+	{
+		ArchiveProbe probe = ArchiveProber.Probe(Single(TestPaths.Fixture("tar/volumes.tar")));
+		Assert.Equal(ContainerKind.Tar, probe.Kind);
+		Assert.Equal(0, probe.SignatureOffset);
+		Assert.IsType<TarDecryptor>(Decryptors.Select(probe));
 	}
 
 	/// <summary>普通文本文件认不出来，交给「跳过」分支。</summary>
@@ -149,6 +200,85 @@ public sealed class UnitScanTests
 			ArchiveProbe probe = ArchiveProber.Probe(Single(host));
 			Assert.Equal(ContainerKind.SevenZip, probe.Kind);
 			Assert.Equal(12 + 1024, probe.SignatureOffset);
+		}
+		finally
+		{
+			TestPaths.Cleanup(workspace);
+		}
+	}
+
+	/// <summary>
+	/// 一组 ZIP 分卷：首卷是 ZIP 局部头、后续卷是数据片段，要认成 <see cref="ContainerKind.SplitZip"/>，
+	/// 交给「拼起来再当 ZIP 解」的那条路。
+	/// </summary>
+	[Fact]
+	public void ProbesSplitZipVolumes()
+	{
+		string workspace = TestPaths.NewWorkspace("split-zip");
+		try
+		{
+			byte[] bytes = File.ReadAllBytes(TestPaths.Fixture("zipcrypto/zipcrypto.zip"));
+			int half = bytes.Length / 2;
+			File.WriteAllBytes(Path.Combine(workspace, "parts.zip.001"), bytes[..half]);
+			File.WriteAllBytes(Path.Combine(workspace, "parts.zip.002"), bytes[half..]);
+
+			DecryptUnit unit = Assert.Single(UnitScanner.Scan(workspace, false));
+			Assert.True(unit.IsVolumes);
+			ArchiveProbe probe = ArchiveProber.Probe(unit);
+			Assert.Equal(ContainerKind.SplitZip, probe.Kind);
+			Assert.IsType<SplitZipDecryptor>(Decryptors.Select(probe));
+		}
+		finally
+		{
+			TestPaths.Cleanup(workspace);
+		}
+	}
+
+	/// <summary>
+	/// 伪装成 mp4 的 ZIP64 容器：EOCD 前面多出 76 字节的 ZIP64「记录 + 定位器」，
+	/// 中央目录不在 <c>eocd - cdSize</c> 上，得按 ZIP64 记录去找。
+	/// </summary>
+	[Fact]
+	public void ProbesZip64DisguisedMp4()
+	{
+		ArchiveProbe probe = ArchiveProber.Probe(Single(TestPaths.Fixture("disguise/mp4-zip64.mp4")));
+		Assert.Equal(ContainerKind.Zip, probe.Kind);
+		Assert.NotNull(probe.Zip);
+		Assert.True(probe.Zip!.Shift > 0);
+		Assert.Equal(2, probe.Zip.Members.Count);
+		Assert.All(probe.Zip.Members, m => Assert.Equal("rel", m.Layout));
+	}
+
+	/// <summary>
+	/// 宿主比原来 32 MB 的扫描上限还长时，尾部拼接的容器照样要能找到。
+	/// </summary>
+	[SevenZFact]
+	public void ProbesTrailingContainerBeyondScanLimit()
+	{
+		string workspace = TestPaths.NewWorkspace("trailing-long");
+		try
+		{
+			string archive = Path.Combine(workspace, "payload.7z");
+			using (FileStream output = File.Create(archive))
+			{
+				foreach (string part in new[] { "volumes/plain.7z.001", "volumes/plain.7z.002" })
+				{
+					using FileStream input = File.OpenRead(TestPaths.Fixture(part));
+					input.CopyTo(output);
+				}
+			}
+			// 33 MB 的「视频」：比旧实现的扫描上限多 1 MB。
+			int prefixLength = (33 * 1024 * 1024) + 12;
+			string host = Path.Combine(workspace, "movie.mp4");
+			using (FileStream output = File.Create(host))
+			{
+				output.Write(new byte[prefixLength]);
+				using FileStream payload = File.OpenRead(archive);
+				payload.CopyTo(output);
+			}
+			ArchiveProbe probe = ArchiveProber.Probe(Single(host));
+			Assert.Equal(ContainerKind.SevenZip, probe.Kind);
+			Assert.Equal(prefixLength, probe.SignatureOffset);
 		}
 		finally
 		{

@@ -9,9 +9,13 @@ namespace AutoDecryptTests;
 public sealed class ScanBoundaryTests
 {
 	/// <summary>尾部扫描不能在块边界上原地打转。</summary>
+	/// <remarks>
+	/// xunit 2.9 起 <c>Timeout</c> 只对 async 用例生效，同步用例会直接报错，所以这里写成 async。
+	/// </remarks>
 	[Fact(Timeout = 30000)]
-	public void TrailingScanTerminatesOnBoundarySizes()
+	public async Task TrailingScanTerminatesOnBoundarySizes()
 	{
+		await Task.Yield();
 		string workspace = TestPaths.NewWorkspace("boundary");
 		try
 		{

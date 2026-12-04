@@ -5,6 +5,7 @@ using System.Buffers.Binary;
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
+using Microsoft.Win32.SafeHandles;
 
 /// <summary>
 /// ZIP 容器（含「宿主文件 + ZIP 信封」这种拼接布局）的结构解析与成员解密。
@@ -12,7 +13,7 @@ using System.Text;
 /// <remarks>
 /// 支持三种常见布局，条目偏移的修正量按「中央目录的实际物理位置 - EOCD 记录的中央目录偏移」
 /// 统一推出，因此绝对偏移、相对偏移都能落到正确位置；两者都对不上时再按签名 + 文件名物理扫描。
-/// 加密只支持 WinZip AES（AE-1 / AE-2，AES-128/192/256）；传统 ZipCrypto 会明确报不支持。
+/// 加密支持 WinZip AES（AE-1 / AE-2，AES-128/192/256）和传统 ZipCrypto（PKZIP 加密）。
 /// </remarks>
 public sealed class ZipEnvelope
 {
@@ -65,6 +66,8 @@ public sealed class ZipMember
 	public int Flags { get; init; }
 	/// <summary>压缩方法。</summary>
 	public int Method { get; init; }
+	/// <summary>MS-DOS 格式的最后修改时间（ZipCrypto 在「有数据描述符」时拿它当口令校验字节）。</summary>
+	public int DosTime { get; init; }
 	/// <summary>AES 扩展字段里记录的真实压缩方法。</summary>
 	public int RealMethod { get; init; }
 	/// <summary>AES 强度：1 = AES-128，2 = AES-192，3 = AES-256，0 = 未加密。</summary>
@@ -88,6 +91,8 @@ public sealed class ZipMember
 	public bool IsEncrypted => (Flags & 1) != 0;
 	/// <summary>是否为 WinZip AES。</summary>
 	public bool IsAes => IsEncrypted && Method == ZipEnvelope.AesMethod;
+	/// <summary>是否为传统 ZipCrypto。</summary>
+	public bool IsZipCrypto => IsEncrypted && Method != ZipEnvelope.AesMethod;
 	/// <summary>是否为目录条目。</summary>
 	public bool IsDirectory => Name.EndsWith('/') || Name.EndsWith('\\');
 	/// <summary>AES 盐长度。</summary>
@@ -110,6 +115,9 @@ public static class ZipProbe
 
 	/// <summary>中央目录超过这个大小就不当作「信封」处理。</summary>
 	private const long MaxCdSize = 32L * 1024 * 1024;
+
+	/// <summary>ZIP64 的 EOCD 记录（56 字节）+ 定位器（20 字节），夹在中央目录和 EOCD 之间。</summary>
+	private const long Zip64TrailerSize = 56 + 20;
 
 	/// <summary>按路径解析。</summary>
 	public static ZipEnvelope? TryRead(string path)
@@ -158,7 +166,14 @@ public static class ZipProbe
 		return null;
 	}
 
-	/// <summary>在候选的 EOCD 位置尝试解析整个 ZIP 结构。</summary>
+	/// <summary>
+	/// 在候选的 EOCD 位置尝试解析整个 ZIP 结构。
+	/// </summary>
+	/// <remarks>
+	/// 中央目录的物理位置有三种可能：EOCD 记的是文件绝对偏移；记的是 ZIP 内部相对偏移，中央目录
+	/// 紧接着 EOCD 往前（中间没有 ZIP64 尾巴）；或者 ZIP64 的 76 字节「记录 + 定位器」夹在中央目录
+	/// 和 EOCD 之间。三种都试一遍，谁能解析出完整中央目录就用谁。
+	/// </remarks>
 	private static ZipEnvelope? TryReadAt(Stream stream, long length, byte[] tail, int index, long eocdOffset)
 	{
 		int commentLength = BinaryPrimitives.ReadUInt16LittleEndian(tail.AsSpan(index + 20, 2));
@@ -169,32 +184,46 @@ public static class ZipProbe
 		long totalEntries = BinaryPrimitives.ReadUInt16LittleEndian(tail.AsSpan(index + 10, 2));
 		long cdSize = BinaryPrimitives.ReadUInt32LittleEndian(tail.AsSpan(index + 12, 4));
 		long recordedCdOffset = BinaryPrimitives.ReadUInt32LittleEndian(tail.AsSpan(index + 16, 4));
-		if (totalEntries == 0xFFFF || cdSize == 0xFFFFFFFF || recordedCdOffset == 0xFFFFFFFF)
+		// 候选：(中央目录物理位置, 该布局里记录的中央目录偏移, 中央目录大小, 条目数)。
+		List<(long CdOffset, long RecordedCdOffset, long CdSize, long TotalEntries)> candidates = [];
+		void Add(long cdOffset, long recordedOffset, long size, long entries)
 		{
-			if (!TryReadZip64(stream, eocdOffset, ref totalEntries, ref cdSize, ref recordedCdOffset))
+			if (size <= 0 || size > MaxCdSize || cdOffset < 0 || cdOffset + size > eocdOffset)
 			{
-				return null;
+				return;
+			}
+			if (!candidates.Any(c => c.CdOffset == cdOffset && c.CdSize == size))
+			{
+				candidates.Add((cdOffset, recordedOffset, size, entries));
 			}
 		}
-		if (cdSize <= 0 || cdSize > MaxCdSize || totalEntries <= 0)
+		bool needsZip64 = totalEntries == 0xFFFF || cdSize == 0xFFFFFFFF || recordedCdOffset == 0xFFFFFFFF;
+		if (!needsZip64)
+		{
+			Add(recordedCdOffset, recordedCdOffset, cdSize, totalEntries);
+			Add(eocdOffset - cdSize, recordedCdOffset, cdSize, totalEntries);
+			Add(eocdOffset - Zip64TrailerSize - cdSize, recordedCdOffset, cdSize, totalEntries);
+		}
+		if (TryReadZip64(stream, eocdOffset, out Zip64Record record))
+		{
+			// ZIP64 记录里的大小/偏移可能也是相对 ZIP 起点的，所以物理位置优先按「中央目录紧贴记录」来认。
+			Add(record.RecordOffset - record.CdSize, record.CdOffset, record.CdSize, record.TotalEntries);
+			Add(eocdOffset - Zip64TrailerSize - record.CdSize, record.CdOffset, record.CdSize, record.TotalEntries);
+			Add(record.CdOffset, record.CdOffset, record.CdSize, record.TotalEntries);
+		}
+		if (candidates.Count == 0)
 		{
 			return null;
 		}
-		// 一条目录项至少 46 字节：条目数多到装不下就说明这个 EOCD 是数据里碰巧凑出来的，
-		// 直接否掉，否则后面会按几万条假条目去解压、去物理扫描。
-		if (totalEntries * 46 > cdSize)
+		foreach ((long cdOffset, long recordedOffset, long size, long entries) in candidates)
 		{
-			return null;
-		}
-		// 两种候选：EOCD 记的是绝对偏移；或者记的是相对偏移（物理位置紧接着 EOCD 往前）。
-		long[] candidates = [recordedCdOffset, eocdOffset - cdSize];
-		foreach (long cdOffset in candidates)
-		{
-			if (cdOffset < 0 || cdOffset + cdSize > eocdOffset)
+			// 一条目录项至少 46 字节：条目数多到装不下就说明这个 EOCD 是数据里碰巧凑出来的，
+			// 直接否掉，否则后面会按几万条假条目去解压、去物理扫描。
+			if (entries <= 0 || entries * 46 > size)
 			{
 				continue;
 			}
-			List<ZipMember>? members = TryParseCentralDirectory(stream, cdOffset, cdSize, (int)totalEntries);
+			List<ZipMember>? members = TryParseCentralDirectory(stream, cdOffset, size, (int)entries);
 			if (members == null || members.Count == 0)
 			{
 				continue;
@@ -202,7 +231,7 @@ public static class ZipProbe
 			ZipEnvelope envelope = new()
 			{
 				EocdOffset = eocdOffset,
-				RecordedCdOffset = recordedCdOffset,
+				RecordedCdOffset = recordedOffset,
 				CdOffset = cdOffset,
 				Members = members,
 			};
@@ -216,34 +245,56 @@ public static class ZipProbe
 		return null;
 	}
 
-	/// <summary>读取 ZIP64 的 EOCD 记录，补全中央目录信息。</summary>
-	private static bool TryReadZip64(Stream stream, long eocdOffset, ref long totalEntries, ref long cdSize, ref long cdOffset)
+	/// <summary>ZIP64 的 EOCD 记录。</summary>
+	private readonly record struct Zip64Record(long RecordOffset, long TotalEntries, long CdSize, long CdOffset);
+
+	/// <summary>
+	/// 读 ZIP64 的 EOCD 记录。
+	/// </summary>
+	/// <remarks>
+	/// 记录通常紧贴在「EOCD 前面 20 字节的定位器」之前，这个位置跟偏移有没有被打补丁无关，先试它；
+	/// 再退回定位器里记的偏移（那种形态下记的是文件的绝对偏移）。
+	/// </remarks>
+	private static bool TryReadZip64(Stream stream, long eocdOffset, out Zip64Record record)
 	{
-		if (eocdOffset < 20)
+		record = default;
+		if (eocdOffset < 20 + 56)
 		{
 			return false;
 		}
+		long located = Zip64LocatedOffset(stream, eocdOffset);
+		foreach (long candidate in new[] { eocdOffset - Zip64TrailerSize, located })
+		{
+			if (candidate < 0 || candidate + 56 > eocdOffset)
+			{
+				continue;
+			}
+			byte[] bytes = new byte[56];
+			stream.Seek(candidate, SeekOrigin.Begin);
+			if (!TryReadExactly(stream, bytes) || BinaryPrimitives.ReadUInt32LittleEndian(bytes) != 0x06064b50u)
+			{
+				continue;
+			}
+			record = new Zip64Record(
+				candidate,
+				(long)BinaryPrimitives.ReadUInt64LittleEndian(bytes.AsSpan(32, 8)),
+				(long)BinaryPrimitives.ReadUInt64LittleEndian(bytes.AsSpan(40, 8)),
+				(long)BinaryPrimitives.ReadUInt64LittleEndian(bytes.AsSpan(48, 8)));
+			return true;
+		}
+		return false;
+	}
+
+	/// <summary>读 ZIP64 定位器里记的 EOCD 记录偏移，没有定位器时返回 -1。</summary>
+	private static long Zip64LocatedOffset(Stream stream, long eocdOffset)
+	{
 		byte[] locator = new byte[20];
 		stream.Seek(eocdOffset - 20, SeekOrigin.Begin);
 		if (!TryReadExactly(stream, locator) || BinaryPrimitives.ReadUInt32LittleEndian(locator) != 0x07064b50u)
 		{
-			return false;
+			return -1;
 		}
-		long z64Offset = (long)BinaryPrimitives.ReadUInt64LittleEndian(locator.AsSpan(8, 8));
-		if (z64Offset < 0 || z64Offset + 56 > eocdOffset)
-		{
-			return false;
-		}
-		byte[] record = new byte[56];
-		stream.Seek(z64Offset, SeekOrigin.Begin);
-		if (!TryReadExactly(stream, record) || BinaryPrimitives.ReadUInt32LittleEndian(record) != 0x06064b50u)
-		{
-			return false;
-		}
-		totalEntries = (long)BinaryPrimitives.ReadUInt64LittleEndian(record.AsSpan(32, 8));
-		cdSize = (long)BinaryPrimitives.ReadUInt64LittleEndian(record.AsSpan(40, 8));
-		cdOffset = (long)BinaryPrimitives.ReadUInt64LittleEndian(record.AsSpan(48, 8));
-		return true;
+		return (long)BinaryPrimitives.ReadUInt64LittleEndian(locator.AsSpan(8, 8));
 	}
 
 	/// <summary>解析中央目录。</summary>
@@ -265,6 +316,7 @@ public static class ZipProbe
 			}
 			int flags = BinaryPrimitives.ReadUInt16LittleEndian(cd.AsSpan(p + 8, 2));
 			int method = BinaryPrimitives.ReadUInt16LittleEndian(cd.AsSpan(p + 10, 2));
+			int dosTime = BinaryPrimitives.ReadUInt16LittleEndian(cd.AsSpan(p + 12, 2));
 			uint crc = BinaryPrimitives.ReadUInt32LittleEndian(cd.AsSpan(p + 16, 4));
 			long compressedSize = BinaryPrimitives.ReadUInt32LittleEndian(cd.AsSpan(p + 20, 4));
 			long uncompressedSize = BinaryPrimitives.ReadUInt32LittleEndian(cd.AsSpan(p + 24, 4));
@@ -326,6 +378,7 @@ public static class ZipProbe
 				RawName = rawName,
 				Flags = flags,
 				Method = method,
+				DosTime = dosTime,
 				RealMethod = realMethod,
 				AesStrength = aesStrength,
 				Crc = crc,
@@ -548,12 +601,14 @@ public sealed class ZipExtractResult
 }
 
 /// <summary>
-/// ZIP 信封的成员解密（含 WinZip AES）。
+/// ZIP 信封的成员解密（WinZip AES 与 ZipCrypto）。
 /// </summary>
 public static class ZipExtractor
 {
 	/// <summary>WinZip AES 的 PBKDF2 迭代次数。</summary>
 	private const int AesIterations = 1000;
+	/// <summary>ZipCrypto 每个成员开头的加密头长度。</summary>
+	private const int ZipCryptoHeaderLength = 12;
 	/// <summary>每块处理的大小（必须是 16 的倍数）。</summary>
 	private const int ChunkSize = 64 * 1024;
 
@@ -564,20 +619,26 @@ public static class ZipExtractor
 		string outputDir, Action<string>? log = null)
 	{
 		using FileStream source = File.OpenRead(archivePath);
+		return Extract(envelope, source, passwords, outputDir, log);
+	}
+
+	/// <summary>
+	/// 在已经打开的流上解密并写出全部成员（分卷拼出来的流没有对应文件，直接从这里进）。
+	/// </summary>
+	public static ZipExtractResult Extract(ZipEnvelope envelope, Stream source, IReadOnlyList<string> passwords,
+		string outputDir, Action<string>? log = null)
+	{
 		List<ZipMember> encrypted = [.. envelope.Members.Where(m => m.IsEncrypted && !m.IsDirectory)];
 		string? password = null;
 		if (encrypted.Count > 0)
 		{
-			if (encrypted.Any(m => !m.IsAes))
-			{
-				throw new NotSupportedException("该 ZIP 用的是传统 ZipCrypto 加密，暂不支持");
-			}
 			if (passwords.Count == 0)
 			{
-				throw new ZipPasswordException("ZIP 信封是加密的，需要提供密码", needsPassword: true);
+				throw new ZipPasswordException("ZIP 是加密的，需要提供密码", needsPassword: true);
 			}
-			// 先用 2 字节口令校验值筛掉错误密码：不需要解密整份数据，几毫秒一个候选。
-			password = passwords.FirstOrDefault(p => encrypted.All(m => MatchesVerifier(source, m, p)));
+			// 先用口令校验值（AES 是 2 字节，ZipCrypto 是加密头最后一个字节）筛掉错误密码：
+			// 不需要解密整份数据，几毫秒一个候选。
+			password = passwords.FirstOrDefault(p => encrypted.All(m => MatchesPassword(source, m, p)));
 			if (password == null)
 			{
 				throw new ZipPasswordException("候选密码都不匹配", needsPassword: false);
@@ -623,7 +684,13 @@ public static class ZipExtractor
 		return new ZipExtractResult { Password = password, Files = written };
 	}
 
-	/// <summary>用 2 字节口令校验值判断密码是否正确（不做完整解密）。</summary>
+	/// <summary>用口令校验值判断密码对不对（不做完整解密）。</summary>
+	private static bool MatchesPassword(Stream source, ZipMember member, string password)
+	{
+		return member.IsAes ? MatchesVerifier(source, member, password) : MatchesZipCryptoHeader(source, member, password);
+	}
+
+	/// <summary>用 2 字节口令校验值判断密码是否正确（WinZip AES）。</summary>
 	private static bool MatchesVerifier(Stream source, ZipMember member, string password)
 	{
 		byte[] salt = new byte[member.AesSaltSize];
@@ -641,6 +708,38 @@ public static class ZipExtractor
 		return derived[^2] == verifier[0] && derived[^1] == verifier[1];
 	}
 
+	/// <summary>
+	/// 解密 12 字节加密头，看最后一个字节是否等于「口令校验字节」（ZipCrypto）。
+	/// </summary>
+	/// <remarks>
+	/// 校验字节是 CRC32 的最高字节；用了数据描述符（标志位 3）时 ZIP 规范改成用最后修改时间的高字节。
+	/// </remarks>
+	private static bool MatchesZipCryptoHeader(Stream source, ZipMember member, string password)
+	{
+		if (member.CompressedSize < ZipCryptoHeaderLength)
+		{
+			return false;
+		}
+		byte[] header = new byte[ZipCryptoHeaderLength];
+		source.Seek(member.DataOffset, SeekOrigin.Begin);
+		if (!ZipProbe.TryReadExactly(source, header))
+		{
+			return false;
+		}
+		ZipCryptoKeys keys = ZipCryptoKeys.FromPassword(password);
+		for (int i = 0; i < header.Length; i++)
+		{
+			header[i] = keys.Decrypt(header[i]);
+		}
+		return header[^1] == ZipCryptoCheckByte(member);
+	}
+
+	/// <summary>ZipCrypto 的口令校验字节。</summary>
+	private static byte ZipCryptoCheckByte(ZipMember member)
+	{
+		return (member.Flags & 8) != 0 ? (byte)(member.DosTime >> 8) : (byte)(member.Crc >> 24);
+	}
+
 	/// <summary>PBKDF2-HMAC-SHA1 派生口令材料：密钥 + MAC 密钥 + 2 字节校验值。</summary>
 	private static byte[] DeriveKey(string password, byte[] salt, int keySize)
 	{
@@ -654,6 +753,11 @@ public static class ZipExtractor
 		if (member.IsAes)
 		{
 			ExtractAesMember(source, member, password!, destination);
+			return;
+		}
+		if (member.IsZipCrypto)
+		{
+			ExtractZipCryptoMember(source, member, password!, destination);
 			return;
 		}
 		source.Seek(member.DataOffset, SeekOrigin.Begin);
@@ -758,6 +862,61 @@ public static class ZipExtractor
 		while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
 		{
 			output.Write(buffer, 0, read);
+		}
+	}
+
+	/// <summary>解出一个 ZipCrypto 成员：先解 12 字节加密头，再按压缩方法解数据。</summary>
+	/// <remarks>
+	/// ZipCrypto 的密文 = 12 字节加密头 + 数据（+ 可选的 12 字节数据描述符，我们不读它）。
+	/// 加密头不参与 CRC，解出来只是拿来校验口令。
+	/// </remarks>
+	private static void ExtractZipCryptoMember(Stream source, ZipMember member, string password, string destination)
+	{
+		byte[] header = new byte[ZipCryptoHeaderLength];
+		source.Seek(member.DataOffset, SeekOrigin.Begin);
+		if (!ZipProbe.TryReadExactly(source, header))
+		{
+			throw new ZipIntegrityException($"成员 {member.Name} 的加密数据不完整");
+		}
+		ZipCryptoKeys keys = ZipCryptoKeys.FromPassword(password);
+		for (int i = 0; i < header.Length; i++)
+		{
+			header[i] = keys.Decrypt(header[i]);
+		}
+		if (header[^1] != ZipCryptoCheckByte(member))
+		{
+			throw new ZipPasswordException("候选密码都不匹配", needsPassword: false);
+		}
+		long cipherLength = member.CompressedSize - ZipCryptoHeaderLength;
+		if (cipherLength < 0)
+		{
+			throw new ZipIntegrityException($"成员 {member.Name} 的大小字段不自洽");
+		}
+		using BoundedStream cipher = new(source, member.DataOffset + ZipCryptoHeaderLength, cipherLength);
+		using ZipCryptoDecryptStream plain = new(cipher, keys, cipherLength);
+		using FileStream output = File.Create(destination);
+		uint crc;
+		if (member.Method == 0)
+		{
+			// STORED：只解出未压缩大小那么多字节，后面可能跟一段数据描述符。
+			crc = CopyWithCrc(plain, output, member.UncompressedSize);
+		}
+		else if (member.Method == 8)
+		{
+			using DeflateStream inflater = new(plain, CompressionMode.Decompress, leaveOpen: true);
+			crc = CopyWithCrc(inflater, output, -1);
+		}
+		else
+		{
+			throw new NotSupportedException($"成员 {member.Name} 的压缩方法 {member.Method} 暂不支持（ZipCrypto）");
+		}
+		if (output.Length != member.UncompressedSize)
+		{
+			throw new ZipIntegrityException($"成员 {member.Name} 解出 {output.Length} 字节，应为 {member.UncompressedSize} 字节");
+		}
+		if (member.Crc != 0 && crc != member.Crc)
+		{
+			throw new ZipIntegrityException($"成员 {member.Name} 的 CRC32 不符（{crc:x8} != {member.Crc:x8}）");
 		}
 	}
 
@@ -1057,5 +1216,306 @@ internal static class Crc32
 			value = Table[(value ^ b) & 0xFF] ^ (value >> 8);
 		}
 		return value ^ 0xFFFFFFFFu;
+	}
+
+	/// <summary>
+	/// ZipCrypto 的密钥更新：直接查表，不做 CRC32 的取反。
+	/// </summary>
+	/// <remarks>
+	/// 传统 PKZIP 加密把 CRC32 表当混淆函数用（<c>key = table[(key ^ value) &amp; 0xFF] ^ (key &gt;&gt; 8)</c>），
+	/// 跟算文件 CRC 的「先取反、算完再取反」不是一套。
+	/// </remarks>
+	public static uint UpdateKey(uint key, byte value)
+	{
+		return Table[(key ^ value) & 0xFF] ^ (key >> 8);
+	}
+}
+
+/// <summary>
+/// ZipCrypto（传统 PKZIP 加密）的密钥状态。
+/// </summary>
+/// <remarks>
+/// 三个密钥从常量出发，每处理一个明文字节更新一次；解密字节由 key2 推出：
+/// <c>temp = key2 | 2; plain = cipher ^ ((temp * (temp ^ 1)) &gt;&gt; 8)</c>。
+/// 这套加密等价于 CRC32 表的自同步流，强度很低，但解老包必须支持。
+/// </remarks>
+internal sealed class ZipCryptoKeys
+{
+	private uint key0 = 0x12345678;
+	private uint key1 = 0x23456789;
+	private uint key2 = 0x34567890;
+
+	/// <summary>用口令派生出初始密钥。</summary>
+	public static ZipCryptoKeys FromPassword(string password)
+	{
+		ZipCryptoKeys keys = new();
+		foreach (byte value in Encoding.UTF8.GetBytes(password))
+		{
+			keys.Update(value);
+		}
+		return keys;
+	}
+
+	/// <summary>解密一个字节的密文，同时更新密钥。</summary>
+	public byte Decrypt(byte cipher)
+	{
+		uint temp = key2 | 2;
+		byte plain = (byte)(cipher ^ (byte)((temp * (temp ^ 1)) >> 8));
+		Update(plain);
+		return plain;
+	}
+
+	/// <summary>按一个明文字节推进密钥。</summary>
+	private void Update(byte value)
+	{
+		key0 = Crc32.UpdateKey(key0, value);
+		key1 = unchecked(((key1 + (key0 & 0xFF)) * 134775813) + 1);
+		key2 = Crc32.UpdateKey(key2, (byte)(key1 >> 24));
+	}
+}
+
+/// <summary>ZipCrypto 解密的只读流（源是去掉 12 字节加密头之后的数据）。</summary>
+internal sealed class ZipCryptoDecryptStream(Stream source, ZipCryptoKeys keys, long length) : Stream
+{
+	private readonly byte[] buffer = new byte[64 * 1024];
+	private int available;
+	private int position;
+	private long consumed;
+
+	/// <inheritdoc/>
+	public override bool CanRead => true;
+	/// <inheritdoc/>
+	public override bool CanSeek => false;
+	/// <inheritdoc/>
+	public override bool CanWrite => false;
+	/// <inheritdoc/>
+	public override long Length => length;
+	/// <inheritdoc/>
+	public override long Position
+	{
+		get => consumed;
+		set => throw new NotSupportedException();
+	}
+
+	/// <inheritdoc/>
+	public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
+
+	/// <inheritdoc/>
+	public override int Read(Span<byte> buffer)
+	{
+		if (buffer.Length == 0)
+		{
+			return 0;
+		}
+		if (position >= available && !Fill())
+		{
+			return 0;
+		}
+		int want = Math.Min(buffer.Length, available - position);
+		this.buffer.AsSpan(position, want).CopyTo(buffer);
+		position += want;
+		consumed += want;
+		return want;
+	}
+
+	/// <inheritdoc/>
+	public override void Flush()
+	{
+	}
+
+	/// <inheritdoc/>
+	public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+	/// <inheritdoc/>
+	public override void SetLength(long value) => throw new NotSupportedException();
+	/// <inheritdoc/>
+	public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+	/// <summary>再读一块密文，原地解密。</summary>
+	private bool Fill()
+	{
+		long remaining = length - consumed;
+		if (remaining <= 0)
+		{
+			return false;
+		}
+		int want = (int)Math.Min(buffer.Length, remaining);
+		int read = source.Read(buffer, 0, want);
+		if (read <= 0)
+		{
+			return false;
+		}
+		for (int i = 0; i < read; i++)
+		{
+			buffer[i] = keys.Decrypt(buffer[i]);
+		}
+		available = read;
+		position = 0;
+		return true;
+	}
+}
+
+/// <summary>
+/// 把一组文件按顺序当成一条只读、可定位的流：ZIP 分卷拼起来就是一个完整的 ZIP，不用先落盘成一个文件。
+/// </summary>
+/// <remarks>
+/// 真「spanned」压缩包会在每一卷末尾补 4 字节的分卷标记 <c>PK\x07\x08</c>，拼的时候要去掉，
+/// 否则这 4 个字节会插进成员数据里。用 <see cref="RandomAccess"/> 按偏移读，多个卷同时打开也没问题。
+/// </remarks>
+internal sealed class ConcatenatedStream : Stream
+{
+	/// <summary>分卷标记。</summary>
+	private static readonly byte[] SplitMarker = [0x50, 0x4B, 0x07, 0x08];
+
+	private readonly string[] files;
+	private readonly SafeFileHandle[] handles;
+	private readonly long[] starts;
+	private readonly long[] lengths;
+	private readonly long total;
+	private long position;
+
+	/// <summary>打开一组分卷。</summary>
+	public ConcatenatedStream(IReadOnlyList<string> parts)
+	{
+		files = [.. parts];
+		handles = new SafeFileHandle[files.Length];
+		starts = new long[files.Length];
+		lengths = new long[files.Length];
+		try
+		{
+			for (int i = 0; i < files.Length; i++)
+			{
+				handles[i] = File.OpenHandle(files[i], FileMode.Open, FileAccess.Read, FileShare.Read);
+				long length = RandomAccess.GetLength(handles[i]);
+				// 非最后一卷末尾的分卷标记不属于归档数据。
+				if (i < files.Length - 1 && EndsWithMarker(handles[i], length))
+				{
+					length -= SplitMarker.Length;
+				}
+				starts[i] = total;
+				lengths[i] = length;
+				total += length;
+			}
+		}
+		catch
+		{
+			DisposeHandles();
+			throw;
+		}
+	}
+
+	/// <inheritdoc/>
+	public override bool CanRead => true;
+	/// <inheritdoc/>
+	public override bool CanSeek => true;
+	/// <inheritdoc/>
+	public override bool CanWrite => false;
+	/// <inheritdoc/>
+	public override long Length => total;
+	/// <inheritdoc/>
+	public override long Position
+	{
+		get => position;
+		set => Seek(value, SeekOrigin.Begin);
+	}
+
+	/// <inheritdoc/>
+	public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
+
+	/// <inheritdoc/>
+	public override int Read(Span<byte> buffer)
+	{
+		int read = 0;
+		while (read < buffer.Length && position < total)
+		{
+			int index = SegmentOf(position);
+			if (index < 0)
+			{
+				break;
+			}
+			long offsetInSegment = position - starts[index];
+			int want = (int)Math.Min(buffer.Length - read, lengths[index] - offsetInSegment);
+			if (want <= 0)
+			{
+				// 这一卷读完了，跳到下一卷的开头。
+				position = starts[index] + lengths[index];
+				continue;
+			}
+			int n = RandomAccess.Read(handles[index], buffer.Slice(read, want), offsetInSegment);
+			if (n <= 0)
+			{
+				break;
+			}
+			read += n;
+			position += n;
+		}
+		return read;
+	}
+
+	/// <inheritdoc/>
+	public override long Seek(long offset, SeekOrigin origin)
+	{
+		long target = origin switch
+		{
+			SeekOrigin.Begin => offset,
+			SeekOrigin.Current => position + offset,
+			SeekOrigin.End => total + offset,
+			_ => throw new ArgumentOutOfRangeException(nameof(origin)),
+		};
+		position = Math.Clamp(target, 0, total);
+		return position;
+	}
+
+	/// <inheritdoc/>
+	public override void Flush()
+	{
+	}
+
+	/// <inheritdoc/>
+	public override void SetLength(long value) => throw new NotSupportedException();
+	/// <inheritdoc/>
+	public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+	/// <inheritdoc/>
+	protected override void Dispose(bool disposing)
+	{
+		if (disposing)
+		{
+			DisposeHandles();
+		}
+		base.Dispose(disposing);
+	}
+
+	/// <summary>定位偏移落在第几卷。</summary>
+	private int SegmentOf(long offset)
+	{
+		for (int i = 0; i < starts.Length; i++)
+		{
+			if (offset < starts[i] + lengths[i])
+			{
+				return i;
+			}
+		}
+		return -1;
+	}
+
+	/// <summary>这一卷末尾是不是分卷标记。</summary>
+	private static bool EndsWithMarker(SafeFileHandle handle, long length)
+	{
+		if (length < SplitMarker.Length)
+		{
+			return false;
+		}
+		byte[] tail = new byte[SplitMarker.Length];
+		return RandomAccess.Read(handle, tail, length - SplitMarker.Length) == tail.Length
+			&& tail.AsSpan().SequenceEqual(SplitMarker);
+	}
+
+	/// <summary>关掉所有句柄。</summary>
+	private void DisposeHandles()
+	{
+		foreach (SafeFileHandle handle in handles)
+		{
+			handle?.Dispose();
+		}
 	}
 }

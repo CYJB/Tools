@@ -10,14 +10,18 @@ public enum ContainerKind
 	Unknown = 0,
 	/// <summary>ZIP（含「宿主 + ZIP 信封」的拼接布局）。</summary>
 	Zip,
+	/// <summary>一组 ZIP 分卷（按顺序拼起来才是一个完整的 ZIP）。</summary>
+	SplitZip,
 	/// <summary>7z（可能是分卷的首卷）。</summary>
 	SevenZip,
 	/// <summary>RAR（可能是尾部拼接的）。</summary>
 	Rar,
+	/// <summary>tar（本身不加密，只是把内层压缩包原样摊出来）。</summary>
+	Tar,
 }
 
 /// <summary>
-/// 一个解密单位：单文件，或者同一组 7z 分卷。
+/// 一个解密单位：单文件，或者同一组分卷。
 /// </summary>
 public sealed class DecryptUnit
 {
@@ -45,8 +49,13 @@ public static class UnitScanner
 	/// <summary>
 	/// 分卷命名：<c>名字.001</c>、<c>名字.001.txt</c>、<c>名字.7z.001</c> 都能认出来。
 	/// </summary>
+	/// <remarks>
+	/// 序号那一段允许夹杂别的字符（<c>名字.00山1</c>）：有些站点为了防止下载工具按扩展名把
+	/// 分卷拼起来，会把 <c>001</c> 改成夹了汉字的写法。只要这一段里正好有三个数字就当作序号。
+	/// 限定三个数字是为了不把 <c>photo.2024.jpg</c> 这类普通名字当成第一卷。
+	/// </remarks>
 	private static readonly Regex VolumePattern = new(
-		@"^(?<stem>.+)\.(?<index>\d{3})(?<tail>(?:\.[^./\\]+)?)$", RegexOptions.Compiled);
+		@"^(?<stem>.+)\.(?<token>(?:[^.\d\\/]*\d){3})(?<tail>(?:\.[^./\\]+)?)$", RegexOptions.Compiled);
 
 	/// <summary>分卷基名里要再剥一层的压缩包扩展名。</summary>
 	private static readonly string[] ArchiveExtensions = [".7z", ".zip", ".rar"];
@@ -60,7 +69,12 @@ public static class UnitScanner
 	}
 
 	/// <summary>把一批文件分组。</summary>
-	public static List<DecryptUnit> Group(IEnumerable<string> files)
+	/// <param name="files">要分组的文件。</param>
+	/// <param name="crossDirectories">
+	/// 允许把不同目录里的同名分卷合成一组。级联时用得上：一个 7z 的两卷可能分别是从两个
+	/// 伪装 mp4 里解出来的，落在两个输出目录里，只有放到一起才能拼回完整的包。
+	/// </param>
+	public static List<DecryptUnit> Group(IEnumerable<string> files, bool crossDirectories = false)
 	{
 		List<string> singles = [];
 		Dictionary<string, List<(int Index, string File)>> groups = new(StringComparer.OrdinalIgnoreCase);
@@ -74,13 +88,14 @@ public static class UnitScanner
 				continue;
 			}
 			string key = string.Join('\u0000',
-				Path.GetDirectoryName(file) ?? "", match.Groups["stem"].Value, match.Groups["tail"].Value);
+				crossDirectories ? "" : Path.GetDirectoryName(file) ?? "",
+				match.Groups["stem"].Value, match.Groups["tail"].Value);
 			if (!groups.TryGetValue(key, out List<(int Index, string File)>? list))
 			{
 				list = [];
 				groups[key] = list;
 			}
-			list.Add((int.Parse(match.Groups["index"].Value), file));
+			list.Add((VolumeIndexOf(match), file));
 		}
 		List<DecryptUnit> units = [];
 		foreach (List<(int Index, string File)> list in groups.Values)
@@ -119,6 +134,21 @@ public static class UnitScanner
 		Files = [file],
 	};
 
+	/// <summary>取序号那一段里的数字（序号段可能夹着别的字符，例如 <c>00山1</c>）。</summary>
+	private static int VolumeIndexOf(Match match)
+	{
+		string token = match.Groups["token"].Value;
+		int value = 0;
+		foreach (char c in token)
+		{
+			if (char.IsAsciiDigit(c))
+			{
+				value = (value * 10) + (c - '0');
+			}
+		}
+		return value;
+	}
+
 	/// <summary>
 	/// 从文件名推出输出基名：去掉分卷序号、再剥一层压缩包扩展名。
 	/// </summary>
@@ -154,7 +184,7 @@ public sealed class ArchiveProbe
 }
 
 /// <summary>
-/// 容器探测：先看头部签名，再看尾部有没有 ZIP 结构，最后扫尾部拼接的容器。
+/// 容器探测：先看头部签名（7z / RAR / tar），再看尾部有没有 ZIP 结构，最后扫尾部拼接的容器。
 /// </summary>
 public static class ArchiveProber
 {
@@ -166,9 +196,19 @@ public static class ArchiveProber
 	private static readonly byte[] Rar5Signature = [0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x01];
 	/// <summary>ZIP 局部头签名。</summary>
 	private static readonly byte[] ZipLocalSignature = [0x50, 0x4B, 0x03, 0x04];
+	/// <summary>
+	/// tar 的 magic：在文件头第 257 字节处，POSIX ustar 写的是 <c>ustar\0</c>、GNU tar 写的是
+	/// <c>ustar  \0</c>，前 5 字节都是 <c>ustar</c>。老式的 V7 tar 没有 magic，认不出来。
+	/// </summary>
+	private static readonly byte[] TarSignature = [0x75, 0x73, 0x74, 0x61, 0x72];
+	/// <summary><see cref="TarSignature"/> 在文件头里的偏移。</summary>
+	private const int TarSignatureOffset = 257;
 
-	/// <summary>找尾部拼接的容器时最多扫多少字节。</summary>
-	private const int TrailingScanLimit = 32 * 1024 * 1024;
+	/// <summary>找尾部拼接的容器时认的签名（7z / RAR4 / RAR5）。</summary>
+	private static readonly byte[][] TrailingSignatures = [SevenZSignature, Rar4Signature, Rar5Signature];
+
+	/// <summary>上面那些签名里最长的字节数，扫描时按它留块间重叠。</summary>
+	private const int MaxSignatureLength = 7;
 
 	/// <summary>探测一个解密单位。</summary>
 	public static ArchiveProbe Probe(DecryptUnit unit)
@@ -178,7 +218,7 @@ public static class ArchiveProber
 			Unit = unit,
 			TotalLength = unit.Files.Sum(f => new FileInfo(f).Length),
 		};
-		byte[] head = ReadHead(unit.FirstFile, 16);
+		byte[] head = ReadHead(unit.FirstFile, TarSignatureOffset + TarSignature.Length);
 		if (StartsWith(head, SevenZSignature))
 		{
 			probe.Kind = ContainerKind.SevenZip;
@@ -189,23 +229,34 @@ public static class ArchiveProber
 			probe.Kind = ContainerKind.Rar;
 			return probe;
 		}
-		// 分卷的后续卷只是数据片段，结构上认不出来；只看首卷的签名，不做整包解析。
-		if (!unit.IsVolumes)
+		if (HasTarSignature(head))
 		{
-			ZipEnvelope? zip = ZipProbe.TryRead(unit.FirstFile);
-			if (zip != null)
+			probe.Kind = ContainerKind.Tar;
+			return probe;
+		}
+		// 分卷的后续卷只是数据片段，结构上认不出来；只看首卷的签名。
+		if (unit.IsVolumes)
+		{
+			// 首卷是 ZIP 局部头：这一组是「ZIP 分卷」，按顺序拼起来才是一个完整的 ZIP。
+			if (StartsWith(head, ZipLocalSignature))
 			{
-				probe.Kind = ContainerKind.Zip;
-				probe.Zip = zip;
-				return probe;
+				probe.Kind = ContainerKind.SplitZip;
 			}
-			long offset = FindTrailingSignature(unit.FirstFile);
-			if (offset > 0)
-			{
-				probe.Kind = IsSevenZAt(unit.FirstFile, offset) ? ContainerKind.SevenZip : ContainerKind.Rar;
-				probe.SignatureOffset = offset;
-				return probe;
-			}
+			return probe;
+		}
+		ZipEnvelope? zip = ZipProbe.TryRead(unit.FirstFile);
+		if (zip != null)
+		{
+			probe.Kind = ContainerKind.Zip;
+			probe.Zip = zip;
+			return probe;
+		}
+		long offset = FindTrailingSignature(unit.FirstFile);
+		if (offset > 0)
+		{
+			probe.Kind = IsSevenZAt(unit.FirstFile, offset) ? ContainerKind.SevenZip : ContainerKind.Rar;
+			probe.SignatureOffset = offset;
+			return probe;
 		}
 		return probe;
 	}
@@ -251,18 +302,35 @@ public static class ArchiveProber
 			|| StartsWith(head, Rar5Signature) || StartsWith(head, ZipLocalSignature);
 	}
 
+	/// <summary>文件是不是 tar（magic 在头部 257 字节处）。</summary>
+	public static bool HasTarSignature(string path)
+	{
+		return HasTarSignature(ReadHead(path, TarSignatureOffset + TarSignature.Length));
+	}
+
+	/// <summary>字节头里的 257 字节处是不是 tar 的 magic。</summary>
+	private static bool HasTarSignature(ReadOnlySpan<byte> head)
+	{
+		return head.Length >= TarSignatureOffset + TarSignature.Length
+			&& head.Slice(TarSignatureOffset).StartsWith(TarSignature);
+	}
+
 	/// <summary>
 	/// 在文件里扫尾部拼接的容器签名，返回第一个命中的位置（0 表示头部就是容器，交给调用方忽略）。
 	/// </summary>
+	/// <remarks>
+	/// 扫的是整个文件：伪装成 mp4 的容器可以接在任意长的宿主后面（实测 mp4 头有 100 MB 级的），
+	/// 只扫开头几十 MB 会漏。7z 签名 6 字节、RAR 签名 7 字节，视频数据里随机凑出来的概率可以忽略。
+	/// </remarks>
 	private static long FindTrailingSignature(string path)
 	{
 		try
 		{
 			using FileStream stream = File.OpenRead(path);
-			long limit = Math.Min(stream.Length, TrailingScanLimit);
+			long length = stream.Length;
 			byte[] buffer = new byte[1 << 20];
 			long position = 0;
-			while (position < limit)
+			while (position < length)
 			{
 				stream.Seek(position, SeekOrigin.Begin);
 				int read = stream.Read(buffer, 0, buffer.Length);
@@ -270,26 +338,18 @@ public static class ArchiveProber
 				{
 					break;
 				}
-				for (int i = 0; i + 8 <= read; i++)
+				int hit = FindSignature(buffer.AsSpan(0, read));
+				if (hit >= 0)
 				{
-					if (buffer[i] != 0x37 && buffer[i] != 0x52)
+					long offset = position + hit;
+					if (offset > 0)
 					{
-						continue;
-					}
-					if (SevenZSignature.AsSpan().SequenceEqual(buffer.AsSpan(i, 6)) ||
-						Rar4Signature.AsSpan().SequenceEqual(buffer.AsSpan(i, 7)) ||
-						Rar5Signature.AsSpan().SequenceEqual(buffer.AsSpan(i, 7)))
-					{
-						long offset = position + i;
-						if (offset > 0)
-						{
-							return offset;
-						}
+						return offset;
 					}
 				}
 				// 保留 7 字节重叠，跨块边界的签名才不会漏；剩下的不够 7 字节就不必再读了，
 				// 否则 step 会变成 0，原地打转。
-				int step = read - 7;
+				int step = read - (MaxSignatureLength - 1);
 				if (step <= 0)
 				{
 					break;
@@ -302,6 +362,21 @@ public static class ArchiveProber
 			// 读不了就当没有尾部容器。
 		}
 		return 0;
+	}
+
+	/// <summary>在缓冲区里找最早出现的容器签名，返回下标，没有时返回 -1。</summary>
+	private static int FindSignature(ReadOnlySpan<byte> buffer)
+	{
+		int best = -1;
+		foreach (byte[] signature in TrailingSignatures)
+		{
+			int index = buffer.IndexOf(signature);
+			if (index >= 0 && (best < 0 || index < best))
+			{
+				best = index;
+			}
+		}
+		return best;
 	}
 
 	/// <summary>指定位置是不是 7z 签名。</summary>
