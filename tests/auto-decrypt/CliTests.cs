@@ -27,7 +27,10 @@ public sealed class CliTests
 			Assert.Equal("auto-decrypt fixture payload v1",
 				File.ReadAllText(Path.Combine(output, "aes256", "readme.txt")));
 			Assert.True(File.Exists(config), text);
-			Assert.Contains(Password256, File.ReadAllText(config));
+			// 历史密码带使用次数，跑完一次性写回配置。
+			string saved = File.ReadAllText(config);
+			Assert.Contains(Password256, saved);
+			Assert.Contains("\"Uses\": 1", saved);
 			Assert.True(File.Exists(fixture));
 		}
 		finally
@@ -88,7 +91,7 @@ public sealed class CliTests
 		}
 	}
 
-	/// <summary>--clean-intermediates：中间那层容器解完就删掉，最终内容和源文件都还在。</summary>
+	/// <summary>中间那层容器解完就删掉（默认行为），最终内容和源文件都还在。</summary>
 	[SevenZFact]
 	public void CleansIntermediates()
 	{
@@ -101,14 +104,44 @@ public sealed class CliTests
 			string config = Path.Combine(workspace, "auto-decrypt.config.json");
 			string output = Path.Combine(workspace, "out");
 			(int exitCode, string text) = TestPaths.Run(tool!,
-				[workspace, "Aes256-Fix", "SevenZip-Fix", "-o", output, "--config", config,
-					"--clean-intermediates"], workspace);
+				[workspace, "Aes256-Fix", "SevenZip-Fix", "-o", output, "--config", config], workspace);
 
 			Assert.True(exitCode == 0, text);
 			Assert.False(File.Exists(Path.Combine(output, "nested", "payload.7z")), text);
-			Assert.True(File.Exists(Path.Combine(output, "nested", "payload", "inner.txt")), text);
+			Assert.True(File.Exists(Path.Combine(output, "nested", "inner.txt")), text);
 			Assert.True(File.Exists(source), text);
 			Assert.Contains("已删掉 1 个中间产物", Flat(text));
+		}
+		finally
+		{
+			TestPaths.Cleanup(workspace);
+		}
+	}
+
+	/// <summary>
+	/// 试错的候选密码不打到控制台：一次可能试十几个，逐条打会刷屏。控制台只留结果表。
+	/// </summary>
+	[SevenZFact]
+	public void DoesNotPrintFailedPasswordAttempts()
+	{
+		(string? tool, string log) = ToolBuilder.Get();
+		Assert.True(tool != null, log);
+		string workspace = TestPaths.NewWorkspace("cli-quiet");
+		try
+		{
+			TestPaths.CopyFixture(workspace, "volumes/secret.7z.001");
+			TestPaths.CopyFixture(workspace, "volumes/secret.7z.002");
+			string config = Path.Combine(workspace, "auto-decrypt.config.json");
+			string output = Path.Combine(workspace, "out");
+			(int exitCode, string text) = TestPaths.Run(tool!,
+				[workspace, "wrong-one", "wrong-two", "SevenZip-Fix", "-o", output, "--config", config], workspace);
+
+			Assert.True(exitCode == 0, text);
+			Assert.True(File.Exists(Path.Combine(output, "secret", "readme.txt")), text);
+			string flat = Flat(text);
+			Assert.DoesNotContain("wrong-one", flat);
+			Assert.DoesNotContain("wrong-two", flat);
+			Assert.DoesNotContain("用密码", flat);
 		}
 		finally
 		{

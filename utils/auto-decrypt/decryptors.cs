@@ -182,6 +182,7 @@ public abstract class SevenZBasedDecryptor : IDecryptor
 			string? lastError = null;
 			string? used = null;
 			bool succeeded = false;
+			// 试错的候选密码不打到控制台：一次可能试十几个，刷屏还难看；结果统一放在报告表里。
 			foreach (string password in candidates)
 			{
 				cancellationToken.ThrowIfCancellationRequested();
@@ -207,9 +208,6 @@ public abstract class SevenZBasedDecryptor : IDecryptor
 						log?.Invoke($"解压中断：{e.Message}");
 						break;
 					}
-					log?.Invoke(CanBeEncrypted
-						? $"用密码 {password} 解压失败：{e.Message}"
-						: $"解压失败：{e.Message}");
 				}
 			}
 			if (!succeeded)

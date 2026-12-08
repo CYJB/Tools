@@ -70,10 +70,23 @@ tar 没有加密字段，`TarDecryptor` 把 `CanBeEncrypted` 关掉，只解一�
 密码留给里层的 7z 分卷；`CascadesThroughTarIntoEncryptedVolumes` 走完整链路，
 `CascadesThroughZipIntoTar` 覆盖「外层 ZIP 里套 tar」时 `ProbablyContainer` 也要认得出 tar。
 
-**删中间产物是按「这一层解成功就删它自己的输入」实现的。** `CleanIntermediates` 打开时，深度 > 0 的
-单位一成功就删掉 `unit.Files`（它就是这一层的容器；各层单位对文件是划分关系，不会误删别人还要用的），
-失败的单位不删，所以换密码能原地重试；源文件所在的第 0 层永远不碰。`DeletesIntermediatesAfterNextLayerSucceeds`、
-`KeepsIntermediatesWhenNextLayerFails`、`DeletesSplitZipPartsAfterMerging` 分别钉这三条。
+**删中间产物是按「这一层解成功就删它自己的输入」实现的，而且是默认行为。** 深度 > 0 的单位一成功
+就删掉 `unit.Files`（它就是这一层的容器；各层单位对文件是划分关系，不会误删别人还要用的），
+失败的单位不删，所以换密码能原地重试；源文件所在的第 0 层永远不碰。
+`DeletesIntermediatesAfterNextLayerSucceeds`、`KeepsIntermediatesWhenNextLayerFails`、
+`DeletesSplitZipPartsAfterMerging` 分别钉这三条。
+
+**历史密码的 LRU 是自己写的，不是 Cyjb 的 `LruCache`。** Cyjb 那个缓存按容量淘汰，但既不暴露枚举、
+也没有「使用次数」，既排不出候选顺序、也没法整份写回配置（而且它是热/冷两段淘汰的改进 LRU）。
+`PasswordBook` 直接用列表维护「最近成功用过的在前」，末尾就是 LRU 该淘汰的那个，`Trim(max)` 一裁了之；
+`PasswordBookTests` 钉了次数累加、复用后挪到最前、超上限淘汰末尾、以及老配置纯字符串数组的兼容读取。
+
+**跑完还会把多余目录压平。** `Flatten` 只动 `CreateOutputDirectory` 建出来的目录（记在 `createdDirs` 里）：
+先把「父目录里只剩它自己」的中间层内容上提一层，再把顶层目录里唯一的那一个子目录提到输出根目录下。
+散文件不动、压缩包内部的目录结构（`2019/0001.jpg`）也不动；压缩包里的文件夹跟源目录同名时先给源目录
+改名腾位置，所以 `title.7z` 里是 `title/` 时结果就是 `_out/title/`，不会变成 `title (2)`。
+`report.Rows[].Output` 会按移动记录（`MapPath`）改到新位置，`LiftsSingleTopDirectoryToRoot`、
+`FlattensTarCascadeIntoTitleDirectory` 覆盖这两步。
 
 **需要 7z 的用例用 `[SevenZFact]`。** 没装 7z 时它把 `Skip` 写上而不是失败——分卷、RAR 的
 解压本来就是调外部 7z 完成的，缺工具不是代码的问题。
