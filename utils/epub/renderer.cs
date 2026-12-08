@@ -162,6 +162,15 @@ public class EPubRenderer : BaseRenderer
 	}
 
 	/// <summary>
+	/// 访问指定的换行节点（用于空行）。
+	/// </summary>
+	/// <param name="node">要访问的换行节点。</param>
+	public override void VisitBreak(Break node)
+	{
+		AddElement("br");
+	}
+
+	/// <summary>
 	/// 访问指定的标题节点。
 	/// </summary>
 	/// <param name="node">要访问的标题节点。</param>

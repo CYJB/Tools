@@ -1,0 +1,34 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+	<TargetFramework>net10.0</TargetFramework>
+	<Nullable>enable</Nullable>
+	<ImplicitUsings>enable</ImplicitUsings>
+	<IsPackable>false</IsPackable>
+	<!-- utils/*.cs 是 .NET 10 基于文件的应用的模块，顶部有 `#!` / `#:` 指令；
+	     这里直接把解析、清洗模块编进测试程序集（命令行端到端测试会另外构建 pack-epub.cs）。 -->
+	<Features>FileBasedProgram</Features>
+  </PropertyGroup>
+
+  <!-- 包版本由 ../../Directory.Packages.props 集中管理。 -->
+  <ItemGroup>
+	<PackageReference Include="Microsoft.NET.Test.Sdk" />
+	<PackageReference Include="xunit" />
+	<PackageReference Include="xunit.runner.visualstudio" />
+  </ItemGroup>
+
+  <ItemGroup>
+	<Using Include="Xunit" />
+  </ItemGroup>
+
+  <!-- 被测模块。`#:include` 在普通工程里不展开，所以依赖的文件也要手工列出来。 -->
+  <ItemGroup>
+	<Compile Include="../../utils/config-holder.cs" />
+	<Compile Include="../../utils/code-pages.cs" />
+	<Compile Include="../../utils/novel/lexicon.cs" />
+	<Compile Include="../../utils/novel/text.cs" />
+	<Compile Include="../../utils/novel/chapters.cs" />
+	<Compile Include="../../utils/novel/reader.cs" />
+  </ItemGroup>
+
+</Project>

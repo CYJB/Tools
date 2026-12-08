@@ -1,3 +1,5 @@
+using System.Text.Json;
+
 namespace AutoDecryptTests;
 
 /// <summary>
@@ -142,6 +144,69 @@ public sealed class CliTests
 			Assert.DoesNotContain("wrong-one", flat);
 			Assert.DoesNotContain("wrong-two", flat);
 			Assert.DoesNotContain("用密码", flat);
+		}
+		finally
+		{
+			TestPaths.Cleanup(workspace);
+		}
+	}
+
+	/// <summary>
+	/// 读配置时不按上限裁剪：上限不是硬要求，只有写配置时才裁。这次什么都没解开，配置文件原样不动。
+	/// </summary>
+	[Fact]
+	public void DoesNotTrimHistoryOnLoad()
+	{
+		(string? tool, string log) = ToolBuilder.Get();
+		Assert.True(tool != null, log);
+		string workspace = TestPaths.NewWorkspace("cli-no-trim-load");
+		try
+		{
+			string config = Path.Combine(workspace, "auto-decrypt.config.json");
+			File.WriteAllText(config, """
+				{
+				  "Passwords": [ { "Password": "a" }, { "Password": "b" }, { "Password": "c" } ],
+				  "MaxPasswords": 2
+				}
+				""");
+			string before = File.ReadAllText(config);
+			(int exitCode, string text) = TestPaths.Run(tool!,
+				[workspace, "-o", Path.Combine(workspace, "out"), "--config", config], workspace);
+
+			Assert.Equal(0, exitCode);
+			Assert.Equal(before, File.ReadAllText(config));
+		}
+		finally
+		{
+			TestPaths.Cleanup(workspace);
+		}
+	}
+
+	/// <summary>写配置时才按上限裁：新密码记进去，末尾的两个按 LRU 淘汰。</summary>
+	[Fact]
+	public void TrimsHistoryOnlyOnSave()
+	{
+		(string? tool, string log) = ToolBuilder.Get();
+		Assert.True(tool != null, log);
+		string workspace = TestPaths.NewWorkspace("cli-trim-save");
+		try
+		{
+			TestPaths.CopyFixture(workspace, "envelope/aes256.pdf");
+			string config = Path.Combine(workspace, "auto-decrypt.config.json");
+			File.WriteAllText(config, """
+				{
+				  "Passwords": [ { "Password": "a" }, { "Password": "b" }, { "Password": "c" } ],
+				  "MaxPasswords": 2
+				}
+				""");
+			(int exitCode, string text) = TestPaths.Run(tool!,
+				[workspace, Password256, "-o", Path.Combine(workspace, "out"), "--config", config], workspace);
+
+			Assert.True(exitCode == 0, text);
+			AutoDecryptConfig saved = JsonSerializer.Deserialize<AutoDecryptConfig>(File.ReadAllText(config))!;
+			Assert.Equal(new[] { Password256, "a" },
+				saved.Passwords.Select(item => item.Password).ToArray());
+			Assert.Contains("按 LRU 淘汰了 2 个", Flat(text));
 		}
 		finally
 		{

@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env -S dotnet --
+#!/usr/bin/env -S dotnet --
 #:include xml.cs
 #nullable enable
 
@@ -50,17 +50,24 @@ class EPubMetadata
 		titleElement.InnerText = title;
 		metadataNode.AppendChild(titleElement);
 
-		var creator = EPubXml.CreateDCElement(document, "creator");
-		metadataNode.AppendChild(creator);
-		creator.SetAttribute("role", "aut");
-		creator.SetAttribute("file-as", author);
-		creator.InnerText = author;
+		if (!string.IsNullOrEmpty(author))
+		{
+			var creator = EPubXml.CreateDCElement(document, "creator");
+			metadataNode.AppendChild(creator);
+			EPubXml.SetOPFAttribute(creator, "role", "aut");
+			EPubXml.SetOPFAttribute(creator, "file-as", author);
+			creator.InnerText = author;
+		}
 
 		var identifier = EPubXml.CreateDCElement(document, "identifier");
 		metadataNode.AppendChild(identifier);
-		identifier.SetAttribute("scheme", "uuid");
+		EPubXml.SetOPFAttribute(identifier, "scheme", "uuid");
 		identifier.SetAttribute("id", "uuid_id");
 		identifier.InnerText = uuid;
+
+		var language = EPubXml.CreateDCElement(document, "language");
+		language.InnerText = "zh";
+		metadataNode.AppendChild(language);
 
 		manifestNode = EPubXml.CreateOPFElement(document, "manifest");
 		package.AppendChild(manifestNode);

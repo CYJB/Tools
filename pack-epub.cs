@@ -9,6 +9,8 @@
 #:include utils/calibre.cs
 #:include utils/compress.cs
 #:include utils/epub/exporter.cs
+#:include utils/novel/chapters.cs
+#:include utils/novel/reader.cs
 #:package Cyjb
 #:package Spectre.Console
 #:package Spectre.Console.Cli
@@ -56,7 +58,7 @@ sealed class PackCommand : AsyncCommand<PackCommand.Settings>
 		[CommandArgument(0, "[path]")]
 		public string? Path { get; init; }
 
-		[Description("静默打包，不询问作者和标题。")]
+		[Description("静默打包，不做任何交互式优化（不询问作者、标题等）。")]
 		[CommandOption("-s|--silent ")]
 		[DefaultValue(false)]
 		public bool Silent { get; init; }
@@ -74,6 +76,18 @@ sealed class PackCommand : AsyncCommand<PackCommand.Settings>
 		[CommandOption("-a|--auto-add ")]
 		[DefaultValue(false)]
 		public bool AutoAdd { get; init; }
+
+		[Description("强制小说文本的编码，例如 utf-8、gb18030、big5。")]
+		[CommandOption("--encoding")]
+		public string? Encoding { get; init; }
+
+		[Description("指定输出的 epub 路径，只在只处理一个文件时有效。")]
+		[CommandOption("-o|--output")]
+		public string? Output { get; init; }
+
+		[Description("本地词表路径，默认为脚本目录下的 lexicon.json。")]
+		[CommandOption("--lexicon")]
+		public string? Lexicon { get; init; }
 	}
 
 	/// <summary>
@@ -130,40 +144,72 @@ sealed class PackCommand : AsyncCommand<PackCommand.Settings>
 		{
 			AnsiConsole.MarkupLine($"[red]无效的路径 {targetPath.EscapeMarkup()}[/]");
 		}
+		else if (settings.Output != null && tasks.Count != 1)
+		{
+			AnsiConsole.MarkupLine("[red]--output 只能在只处理一个文件时使用[/]");
+			return 1;
+		}
 		else
 		{
+			// 只处理一个 txt 时允许交互式优化，批量处理时只使用确定性规则。
+			// 输出被重定向（非交互式终端）时也不能询问，否则 Spectre 会直接报错。
+			var canPrompt = AnsiConsole.Profile.Capabilities.Interactive;
+			var interactive = !silent && tasks.Count == 1 && canPrompt;
 			foreach (var task in tasks)
 			{
 				var path = task.Path;
 				AnsiConsole.MarkupLine($"正在打包 [green]{path.EscapeMarkup()}[/]");
-				var (author, title) = DetectBookInfo(Path.GetFileName(path), silent);
-				string epubPath;
-				string dirPath = Path.GetDirectoryName(path)!;
-				if (dirPath.Length == 0)
-				{
-					// 无目录，使用当前路径。
-					dirPath = Directory.GetCurrentDirectory();
-				}
-				if (title == "" && author == "")
-				{
-					epubPath = Path.Combine(dirPath, path + ".epub");
-				}
-				else
-				{
-					epubPath = Path.Combine(dirPath, $"[{author}] {title}.epub");
-				}
-				EPubExporter exporter = new(epubPath, title, author);
 				if (task.Type == PackType.Comic)
 				{
+					var (author, title) = DetectBookInfo(Path.GetFileName(path), silent || !canPrompt);
+					EPubExporter exporter = new(settings.Output ?? GetEpubPath(path, title, author), title, author);
 					await PackComic(task.Path, exporter, compress, calibre);
 				}
 				else
 				{
-					// TODO
+					await PackNovel(task.Path, settings, interactive, calibre);
 				}
 			}
 		}
 		return 0;
+	}
+
+	/// <summary>
+	/// 返回 epub 的输出路径。
+	/// </summary>
+	/// <param name="path">源文件路径。</param>
+	/// <param name="title">书名。</param>
+	/// <param name="author">作者。</param>
+	private static string GetEpubPath(string path, string title, string author)
+	{
+		string dirPath = Path.GetDirectoryName(path)!;
+		if (dirPath.Length == 0)
+		{
+			// 无目录，使用当前路径。
+			dirPath = Directory.GetCurrentDirectory();
+		}
+		string name;
+		if (string.IsNullOrEmpty(title) && string.IsNullOrEmpty(author))
+		{
+			name = Path.GetFileName(path) + ".epub";
+		}
+		else if (string.IsNullOrEmpty(author))
+		{
+			name = title + ".epub";
+		}
+		else if (string.IsNullOrEmpty(title))
+		{
+			name = $"[{author}].epub";
+		}
+		else
+		{
+			name = $"[{author}] {title}.epub";
+		}
+		foreach (char ch in Path.GetInvalidFileNameChars())
+		{
+			name = name.Replace(ch, '_');
+		}
+		return Path.Combine(dirPath, name);
 	}
 
 	/// <summary>
@@ -222,8 +268,15 @@ sealed class PackCommand : AsyncCommand<PackCommand.Settings>
 		}
 		else if (File.Exists(path))
 		{
-			// 是文件，检查格式。
-			tasks.Add(new PackTask(path, PackType.Novel));
+			// 是文件，只有 txt 能作为小说打包。
+			if (Path.GetExtension(path).Equals(".txt", StringComparison.OrdinalIgnoreCase))
+			{
+				tasks.Add(new PackTask(path, PackType.Novel));
+			}
+			else
+			{
+				AnsiConsole.MarkupLine($"[yellow]跳过 {Path.GetFileName(path).EscapeMarkup()}：不是 txt 文件[/]");
+			}
 		}
 	}
 
@@ -241,26 +294,334 @@ sealed class PackCommand : AsyncCommand<PackCommand.Settings>
 		}
 		if (!silent)
 		{
-			// 临时绕过
-			// https://github.com/spectreconsole/spectre.console/issues/1181
-			var originValue = title;
-			var escapedValue = title.EscapeMarkup();
-			var titlePrompt = new TextPrompt<string>("  请输入标题:").DefaultValue(escapedValue);
-			title = AnsiConsole.Prompt(titlePrompt);
-			if (title == escapedValue)
-			{
-				title = originValue;
-			}
-			originValue = author;
-			escapedValue = author.EscapeMarkup();
-			var authorPrompt = new TextPrompt<string>("  请输入作者:").DefaultValue(escapedValue);
-			author = AnsiConsole.Prompt(authorPrompt);
-			if (author == escapedValue)
-			{
-				author = originValue;
-			}
+			(title, author) = AskBookInfo(title, author);
 		}
 		return (author, title);
+	}
+
+	/// <summary>
+	/// 询问用户确认书名和作者。
+	/// </summary>
+	private static (string title, string author) AskBookInfo(string? title, string? author)
+	{
+		// 临时绕过
+		// https://github.com/spectreconsole/spectre.console/issues/1181
+		string originValue = title ?? "";
+		string escapedValue = originValue.EscapeMarkup();
+		var titlePrompt = new TextPrompt<string>("  请输入标题:").DefaultValue(escapedValue);
+		string newTitle = AnsiConsole.Prompt(titlePrompt);
+		if (newTitle == escapedValue)
+		{
+			newTitle = originValue;
+		}
+		originValue = author ?? "";
+		escapedValue = originValue.EscapeMarkup();
+		var authorPrompt = new TextPrompt<string>("  请输入作者:").DefaultValue(escapedValue);
+		string newAuthor = AnsiConsole.Prompt(authorPrompt);
+		if (newAuthor == escapedValue)
+		{
+			newAuthor = originValue;
+		}
+		return (newTitle, newAuthor);
+	}
+
+	/// <summary>
+	/// 打包小说（txt）。
+	/// </summary>
+	/// <param name="path">txt 文件路径。</param>
+	/// <param name="settings">命令设置。</param>
+	/// <param name="interactive">是否允许交互式优化。</param>
+	/// <param name="calibre">calibre 数据库。</param>
+	private static async Task PackNovel(string path, Settings settings, bool interactive, Calibre? calibre)
+	{
+		NovelTextFile file;
+		try
+		{
+			file = NovelReader.Read(path, settings.Encoding);
+		}
+		catch (Exception ex) when (ex is IOException or ArgumentException or NotSupportedException)
+		{
+			AnsiConsole.MarkupLine($"  [red]读取失败：{ex.Message.EscapeMarkup()}[/]");
+			return;
+		}
+		if (interactive && !file.Certain)
+		{
+			// 不是 UTF-8，按 GB18030 兜底读出来的，问一下用户。
+			if (!AnsiConsole.Confirm($"  按 [green]{file.EncodingName.EscapeMarkup()}[/] 读取？", true))
+			{
+				string encoding = AnsiConsole.Prompt(new SelectionPrompt<string>()
+					.Title("  请选择编码：")
+					.AddChoices(NovelReader.CommonEncodings));
+				try
+				{
+					file = NovelReader.Read(path, encoding);
+				}
+				catch (Exception ex) when (ex is IOException or ArgumentException or NotSupportedException)
+				{
+					AnsiConsole.MarkupLine($"  [red]读取失败：{ex.Message.EscapeMarkup()}[/]");
+					return;
+				}
+			}
+		}
+
+		string lexiconPath = settings.Lexicon ?? Path.Combine(FileUtils.GetScriptFolder(), "lexicon.json");
+		NovelLexicon lexicon = NovelLexicon.Load(lexiconPath);
+		foreach (string warning in lexicon.Warnings)
+		{
+			AnsiConsole.MarkupLine($"  [yellow]{warning.EscapeMarkup()}[/]");
+		}
+
+		(string? fileTitle, string? fileAuthor) = NovelBookInfo.Detect(path);
+		(fileTitle, fileAuthor) = NovelBookInfo.Refine(FirstNonEmptyLine(file.Lines), fileTitle, fileAuthor);
+		NovelParseOptions options = new()
+		{
+			Title = fileTitle,
+			Author = fileAuthor,
+			Lexicon = lexicon,
+		};
+		NovelBook book = NovelParser.Parse(file.Lines, options);
+
+		if (interactive)
+		{
+			book = OptimizeNovel(file, options, book, lexicon);
+		}
+
+		string title = string.IsNullOrWhiteSpace(book.Title) ? fileTitle ?? Path.GetFileNameWithoutExtension(path) : book.Title;
+		string author = book.Author ?? fileAuthor ?? "";
+		if (interactive)
+		{
+			(title, author) = AskBookInfo(title, author);
+		}
+		string? coverPath = NovelBookInfo.FindCover(path, title);
+
+		AnsiConsole.MarkupLine($"  编码 [green]{file.EncodingName.EscapeMarkup()}[/]，[green]{book.Chapters.Count}[/] 章，{book.ParagraphCount} 段"
+			+ (book.CleanedLines > 0 ? $"，清理 {book.CleanedLines} 行" : ""));
+		if (coverPath != null)
+		{
+			AnsiConsole.MarkupLine($"  封面 [green]{Path.GetFileName(coverPath).EscapeMarkup()}[/]");
+		}
+		foreach (string warning in book.Warnings)
+		{
+			AnsiConsole.MarkupLine($"  [yellow]{warning.EscapeMarkup()}[/]");
+		}
+		if (book.Chapters.Count == 0)
+		{
+			AnsiConsole.MarkupLine("  [red]没有解析出正文，跳过[/]");
+			return;
+		}
+
+		// 小说默认与 txt 同名（和参考的「xxx.txt / xxx.epub」一致），元数据里仍然写书名和作者。
+		string epubPath = settings.Output ?? Path.ChangeExtension(path, ".epub");
+		if (File.Exists(epubPath) && interactive && !AnsiConsole.Confirm($"  [yellow]{epubPath.EscapeMarkup()}[/] 已存在，是否覆盖？", true))
+		{
+			return;
+		}
+		string? dirPath = Path.GetDirectoryName(epubPath);
+		if (!string.IsNullOrEmpty(dirPath))
+		{
+			Directory.CreateDirectory(dirPath);
+		}
+		try
+		{
+			await AnsiConsole.Status().StartAsync("生成 epub...", async ctx =>
+			{
+				EPubExporter exporter = new(epubPath, title, author);
+				exporter.AddTitlePage(coverPath, book.Summary);
+				for (int i = 0; i < book.Chapters.Count; i++)
+				{
+					NovelChapter chapter = book.Chapters[i];
+					Document document = new();
+					if (!chapter.IsImplicit)
+					{
+						// 没有章节标题的正文页只保留 <title>，正文里不再重复「正文」这个标题。
+						document.Children.Add(new Heading(2) { Children = { new Literal(chapter.FullTitle) } });
+					}
+					foreach (string paragraph in chapter.Paragraphs)
+					{
+						if (paragraph == NovelText.SeparatorMark)
+						{
+							// 分隔线（如 ——————————）输出成 <hr/>。
+							document.Children.Add(new ThematicBreak());
+						}
+						else if (paragraph == NovelText.BlankMark)
+						{
+							// 章节内的空行输出成 <p><br/></p>。
+							document.Children.Add(new Paragraph { Children = { new Break(true, default) } });
+						}
+						else
+						{
+							document.Children.Add(new Paragraph { Children = { new Literal(paragraph) } });
+						}
+					}
+					string id = (i + 1).ToString("D2", CultureInfo.InvariantCulture);
+					exporter.AddPage(id, chapter.FullTitle, chapter.Title, document, chapter.NavPath);
+				}
+				exporter.Finish();
+			});
+		}
+		catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+		{
+			AnsiConsole.MarkupLine($"  [red]生成 epub 失败：{ex.Message.EscapeMarkup()}[/]");
+			return;
+		}
+		AnsiConsole.MarkupLine($"  已生成 [green]{epubPath.EscapeMarkup()}[/]");
+
+		if (calibre != null)
+		{
+			string? id = await calibre.Add([epubPath], new CalibreBookOptions()
+			{
+				Title = title,
+				Authors = author,
+				Automerge = "new_record",
+			});
+			if (string.IsNullOrEmpty(id))
+			{
+				AnsiConsole.MarkupLine("  [yellow]未能获取书籍 ID[/]");
+			}
+			else
+			{
+				AnsiConsole.MarkupLine($"  已添加到 calibre [green]{id.EscapeMarkup()}[/]");
+			}
+		}
+	}
+
+	/// <summary>
+	/// 返回第一个非空行。
+	/// </summary>
+	private static string? FirstNonEmptyLine(string[] lines)
+	{
+		foreach (string line in lines)
+		{
+			string text = line.Trim();
+			if (text.Length > 0)
+			{
+				return text;
+			}
+		}
+		return null;
+	}
+
+	/// <summary>
+	/// 一行内用左右方向键选择「跳过」或「忽略」，回车确认；默认跳过。
+	/// </summary>
+	/// <returns>是否选择忽略（加入忽略列表）。</returns>
+	private static bool AskIgnoreToken(string token, int count, int index, int total)
+	{
+		int selected = 0;
+		bool done = false;
+		string Render()
+		{
+			string skip = selected == 0 ? "[invert] 跳过 [/]" : " 跳过 ";
+			string ignore = selected == 1 ? "[invert] 忽略 [/]" : " 忽略 ";
+			return $"  {index}/{total}  [green]{token.EscapeMarkup()}[/]（{count} 次）  {skip}  {ignore}";
+		}
+		AnsiConsole.Live(new Markup(Render())).Start(ctx =>
+		{
+			while (!done)
+			{
+				ctx.UpdateTarget(new Markup(Render()));
+				ctx.Refresh();
+				ConsoleKeyInfo? key = AnsiConsole.Console.Input.ReadKey(true);
+				if (key is null)
+				{
+					break;
+				}
+				switch (key.Value.Key)
+				{
+					case ConsoleKey.LeftArrow:
+					case ConsoleKey.UpArrow:
+					case ConsoleKey.Tab:
+						selected = 0;
+						break;
+					case ConsoleKey.RightArrow:
+					case ConsoleKey.DownArrow:
+						selected = 1;
+						break;
+					case ConsoleKey.Enter:
+						done = true;
+						break;
+				}
+			}
+		});
+		AnsiConsole.WriteLine();
+		return selected == 1;
+	}
+
+	/// <summary>
+	/// 交互式优化小说：还原未处理的混淆文本、补充分章、确认书名和作者。
+	/// </summary>
+	private static NovelBook OptimizeNovel(NovelTextFile file, NovelParseOptions options, NovelBook book, NovelLexicon lexicon)
+	{
+		// 1. 未还原的拼音/拉丁文本：一行内左右选择「跳过」或「忽略」，回车确认。
+		var tokens = FindUnresolvedTokens(book, lexicon);
+		if (tokens.Count > 0)
+		{
+			AnsiConsole.MarkupLine($"  发现 [yellow]{tokens.Count}[/] 个未还原的拉丁文本（←→ 选择跳过/忽略，回车确认，默认跳过）");
+			bool learned = false;
+			int index = 0;
+			foreach (var pair in tokens.OrderByDescending(pair => pair.Value))
+			{
+				index++;
+				if (AskIgnoreToken(pair.Key, pair.Value, index, tokens.Count))
+				{
+					lexicon.AddIgnored(pair.Key);
+					learned = true;
+				}
+			}
+			if (learned)
+			{
+				lexicon.Save();
+				book = NovelParser.Parse(file.Lines, options);
+			}
+		}
+
+		// 2. 没检测到章节时，问一下是否按可疑的行拆分。
+		if (book.Chapters.Count <= 1)
+		{
+			var candidates = NovelParser.FindChapterCandidates(file.Lines, book);
+			if (candidates.Count > 0)
+			{
+				AnsiConsole.MarkupLine($"  检测到 [yellow]{candidates.Count}[/] 行可能是章节标题：");
+				foreach (var candidate in candidates.Take(10))
+				{
+					AnsiConsole.MarkupLine($"    {candidate.Index + 1}: {candidate.Text.EscapeMarkup()}");
+				}
+				if (candidates.Count > 10)
+				{
+					AnsiConsole.MarkupLine($"    ……还有 {candidates.Count - 10} 行");
+				}
+				if (AnsiConsole.Confirm("  按这些行拆分章节？", true))
+				{
+					options.ForcedChapterLines = candidates.Select(candidate => candidate.Index).ToHashSet();
+					book = NovelParser.Parse(file.Lines, options);
+				}
+			}
+		}
+		return book;
+	}
+
+	/// <summary>
+	/// 统计书里未还原的拉丁文本。
+	/// </summary>
+	private static Dictionary<string, int> FindUnresolvedTokens(NovelBook book, NovelLexicon lexicon)
+	{
+		Dictionary<string, int> counts = new(StringComparer.OrdinalIgnoreCase);
+		void Scan(string text)
+		{
+			foreach (string token in NovelText.EnumerateUnresolvedTokens(text, lexicon))
+			{
+				counts[token] = counts.GetValueOrDefault(token) + 1;
+			}
+		}
+		foreach (NovelChapter chapter in book.Chapters)
+		{
+			Scan(chapter.Title);
+			foreach (string paragraph in chapter.Paragraphs)
+			{
+				Scan(paragraph);
+			}
+		}
+		return counts;
 	}
 
 	/// <summary>

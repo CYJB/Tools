@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env -S dotnet --
+#!/usr/bin/env -S dotnet --
 #:include ../file.cs
 #:include ../image.cs
 #:include metadata.cs
@@ -31,6 +31,10 @@ public class EPubExporter : IEPubExporter
 	/// 主样式的文件路径。
 	/// </summary>
 	private const string MainStylePath = "css/main.css";
+	/// <summary>
+	/// XHTML 规范的命名空间。
+	/// </summary>
+	private const string XhtmlNamespace = "http://www.w3.org/1999/xhtml";
 
 	/// <summary>
 	/// 当前文档的唯一标识。
@@ -93,9 +97,10 @@ public class EPubExporter : IEPubExporter
 		renderer = new EPubRenderer(this);
 
 		// 写入基础文件。
-		using (StreamWriter writer = new(archive.CreateEntry("mimetype").Open()))
+		// mimetype 必须是第一个条目、不压缩、而且内容里不能有多余的空白（不能写换行）。
+		using (StreamWriter writer = new(archive.CreateEntry("mimetype", CompressionLevel.NoCompression).Open()))
 		{
-			writer.WriteLine("application/epub+zip");
+			writer.Write("application/epub+zip");
 		}
 		using (StreamWriter writer = new(archive.CreateEntry("META-INF/container.xml").Open()))
 		{
@@ -121,6 +126,76 @@ public class EPubExporter : IEPubExporter
 	/// 获取输出文件路径。
 	/// </summary>
 	public string FilePath => filePath;
+
+	/// <summary>
+	/// 添加标题页（书名 + 作者 + 简介 + 封面）。
+	/// </summary>
+	/// <param name="coverPath">封面图片路径，可以为 <c>null</c>。</param>
+	/// <param name="summary">简介段落，可以为 <c>null</c>。</param>
+	public void AddTitlePage(string? coverPath = null, IEnumerable<string>? summary = null)
+	{
+		string? coverHref = null;
+		if (!string.IsNullOrEmpty(coverPath) && File.Exists(coverPath))
+		{
+			coverHref = AddImage(coverPath, "cover", title, true);
+		}
+		const string pageId = "title";
+		const string pagePath = pageId + ".xhtml";
+		using (Stream stream = archive.CreateEntry(pagePath).Open())
+		{
+			using XmlWriter writer = XmlWriter.Create(stream, xmlWriterSettings);
+			writer.WriteStartDocument();
+			writer.WriteStartElement("html", XhtmlNamespace);
+			writer.WriteAttributeString("xml", "lang", null, "zh-CN");
+			{
+				writer.WriteStartElement("head", XhtmlNamespace);
+				writer.WriteElementString("title", XhtmlNamespace, title);
+				writer.WriteStartElement("link", XhtmlNamespace);
+				writer.WriteAttributeString("rel", "stylesheet");
+				writer.WriteAttributeString("type", "text/css");
+				writer.WriteAttributeString("href", MainStylePath);
+				writer.WriteEndElement();
+				writer.WriteEndElement();
+			}
+			{
+				writer.WriteStartElement("body", XhtmlNamespace);
+				writer.WriteElementString("h1", XhtmlNamespace, title);
+				if (!string.IsNullOrEmpty(author))
+				{
+					writer.WriteStartElement("p", XhtmlNamespace);
+					writer.WriteAttributeString("class", "center");
+					writer.WriteString("作者：" + author);
+					writer.WriteEndElement();
+				}
+				if (summary != null)
+				{
+					bool first = true;
+					foreach (string paragraph in summary)
+					{
+						if (string.IsNullOrWhiteSpace(paragraph))
+						{
+							continue;
+						}
+						// 第一段前面加上「简介：」，后面几段直接接在后面。
+						writer.WriteElementString("p", XhtmlNamespace, first ? "简介：" + paragraph : paragraph);
+						first = false;
+					}
+				}
+				if (coverHref != null)
+				{
+					// 封面放在简介后面。
+					writer.WriteStartElement("img", XhtmlNamespace);
+					writer.WriteAttributeString("class", "cover");
+					writer.WriteAttributeString("src", coverHref);
+					writer.WriteEndElement();
+				}
+				writer.WriteEndElement();
+			}
+			writer.WriteEndElement();
+			writer.WriteEndDocument();
+		}
+		AddPageMeta(pageId, pagePath, title);
+	}
 
 	/// <summary>
 	/// 添加指定的页面。

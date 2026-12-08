@@ -24,21 +24,40 @@
 | `string` | 字符串辅助（`StringUtils.RandomString`） |
 | `code-pages` | 字符编码支持（`CodePages.RegisterGBK`） |
 | `lrc` | lrc 歌词的解析、时间轴平移与序列化（`Lrc.Parse` / `Lrc.BuildCues` / `Lrc.ToLrc` / `Lrc.ToSrt` / `Lrc.FindSidecarFiles`，`audiobook` 用它把同名 lrc 合进 m4b；单元测试在 [tests/lrc](../tests/lrc/CONTEXT.md)） |
+| `novel` | txt 小说的编码识别、文本清洗、章节划分和本地词表（`NovelReader` / `NovelText` / `NovelParser` / `NovelLexicon`），具体实现在子目录 `novel/`，`pack-epub` 用它把 txt 打包成 epub，`novel-format` 用它原地整理 txt；规则说明统一写在根目录的 [novel-text.md](../novel-text.md) |
 | `auto-decrypt` | 批量解密引擎（`AutoDecryptEngine`：扫描、分卷分组、结构探测、密码猜测、级联），具体实现在子目录 `auto-decrypt/` |
 
 ## 子目录
 
-### `epub/` — epub 文件生成
+### `epub/` — epub 文件的读写
+
+`pack-epub`（只写）、`split-epub`（读 + 写）的子目录实现。写出来的结构和样式就是本仓库的「标准 epub」：
+`mimetype` → `META-INF/container.xml` → `metadata.opf` / `toc.ncx` / `css/main.css` / `title.xhtml` /
+`page_01.xhtml`… / `images/`，细节见 [split-epub.md](../split-epub.md)。
 
 | 文件 | 说明 |
 |:----:|------|
 | `exporter.cs` | epub 导出器（组装整本书），`EPubExporter` |
+| `importer.cs` | 标准 epub（EPUB 2/3）的读取与页面转换：`EPubReader` 解析容器 / 元数据 / 清单 / 书脊 / `toc.ncx` 或导航文档，`EPubPage` + `EPubBlock` 是页面里的段落 / 图片 / 空行 / 标题，`EPubImageStore` 把图片解到临时目录，`EPubPageBuilder` 把页面转成 `Cyjb.Markdown.Document` 交给 `EPubExporter` |
 | `metadata.cs` | epub 元数据（标题、作者等），`EPubMetadata` |
 | `navigation.cs` | epub 导航/目录 |
 | `renderer.cs` | epub 页面渲染（HTML 生成） |
 | `xml.cs` | XML 工具函数，`EPubXml` |
 | `container.xml` | epub 容器模板（静态，运行时按源码路径读取） |
 | `main.css` | epub 样式（静态，运行时按源码路径读取） |
+
+`importer.cs` 自己 `#:include exporter.cs`（`Cyjb.Markdown` 由后者声明），所以引用它时不要再声明这个包。
+
+### `novel/` — txt 小说解析
+
+`pack-epub` 的子目录实现。
+
+| 文件 | 说明 |
+|:----:|------|
+| `lexicon.cs` | 本地词表（混淆文本还原规则、整词替换表、忽略列表、广告规则），`NovelLexicon`；词表文件在仓库根目录的 `lexicon.json`，不进 git |
+| `text.cs` | 单行文本清洗：全半角、HTML 实体、标点、空白，`NovelText`（广告——行内片段和整行垃圾——按词表的 `ads` 删，没词表就不删） |
+| `chapters.cs` | 章节划分、书名/作者检测，`NovelParser` / `NovelBookInfo` |
+| `reader.cs` | 编码识别（BOM / 严格 UTF-8 / GB18030 兜底）与按行拆分，`NovelReader` |
 
 ### `baidu-pan/` — 百度网盘 API
 
@@ -68,9 +87,15 @@
 
 | 文件 | 说明 |
 |:----:|------|
-| `zip-envelope.cs` | ZIP 结构解析（EOCD / 中央目录 / 三种偏移布局）与 WinZip AES 解密（`ZipProbe` / `ZipExtractor` / `CtrDecryptStream`） |
-| `units.cs` | 分卷分组、容器签名探测（`UnitScanner` / `ArchiveProber`） |
-| `decryptors.cs` | 各种解密手段与注册表（`IDecryptor` / `ZipEnvelopeDecryptor` / `SevenZipDecryptor` / `RarDecryptor`） |
-| `passwords.cs` | 密码候选与历史（`PasswordBook`）、配置模型（`AutoDecryptConfig`） |
+| `zip-envelope.cs` | ZIP 结构解析（EOCD / 中央目录 / 绝对·相对·混合偏移，以及 ZIP64 的「记录 + 定位器」）、WinZip AES 与 ZipCrypto 解密、分卷拼接流（`ZipProbe` / `ZipExtractor` / `CtrDecryptStream` / `ConcatenatedStream`） |
+| `units.cs` | 分卷分组（序号段可夹别的字符、级联时允许跨目录成组）、容器签名探测（`UnitScanner` / `ArchiveProber`；7z / RAR / ZIP 看文件头，tar 的 magic 在第 257 字节处） |
+| `decryptors.cs` | 各种解密手段与注册表（`IDecryptor` / `ZipEnvelopeDecryptor` / `SplitZipDecryptor` / `SevenZipDecryptor` / `RarDecryptor` / `TarDecryptor`） |
+| `passwords.cs` | 密码候选与历史（`PasswordBook`：最近成功用过的在前，带使用次数，超上限按 LRU 淘汰）、配置模型（`AutoDecryptConfig` / `PasswordUsage` 及其 JSON 转换器，兼容老配置的纯字符串数组） |
 
 新增一种加密方式：实现 `IDecryptor` 并加进 `Decryptors.All`，扫描、密码猜测、报告都不用改。
+
+引擎按层推进（见 `AutoDecryptEngine.RunAsync`）：一层全解完再把产物重新分组、挑出容器当下一层，
+这样「两个伪装 mp4 各装一卷」才能跨目录凑成一组；临时文件写在输出目录的上一层，不占系统盘的 `%TEMP%`。
+跑完还有一遍 `Flatten`：把套娃留下、只剩一个子目录的中间层压掉，最终内容是一层目录时直接提到输出根目录下
+（重名加序号），报告里的输出路径跟着改；只动本次运行建出来的目录，压缩包自己的目录结构不碰。
+ZIP 分卷（`SplitZipDecryptor`）连临时文件都不用：`ConcatenatedStream` 把几卷接成一条可定位的流直接解。

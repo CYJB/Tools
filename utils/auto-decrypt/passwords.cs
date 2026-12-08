@@ -38,9 +38,6 @@ public sealed class PasswordBook
 	/// <summary>历史有没有变过（新密码、次数或顺序），决定跑完要不要写配置。</summary>
 	public bool Changed { get; private set; }
 
-	/// <summary>本次运行成功用到密码的次数（新密码和复用历史都算），只用来写提示文案。</summary>
-	public int Recalled { get; private set; }
-
 	/// <summary>
 	/// 生成候选密码：先显式传入的，再历史密码，去掉重复和空值。
 	/// </summary>
@@ -68,7 +65,6 @@ public sealed class PasswordBook
 			return false;
 		}
 		Changed = true;
-		Recalled++;
 		int index = IndexOf(password);
 		if (index < 0)
 		{

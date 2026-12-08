@@ -1,6 +1,12 @@
 bin
 obj
 *.config.json
+# 本地词表可能包含不适合提交的内容（敏感词的反混淆映射），只在本机维护。
+lexicon.json
+*.lexicon.json
+lexicon.json.bak
+# 只记本机环境的说明（模型、路径等），不进 git。
+*.local.md
 *.lscache
 .vs
 *.exe

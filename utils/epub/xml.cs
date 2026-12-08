@@ -11,7 +11,7 @@ static class EPubXml
 	/// <summary>
 	/// OPF 规范的命名空间。
 	/// </summary>
-	private const string OPFNamespaceURI = "http://www.idpf.org/2007/opf";
+	public const string OPFNamespaceURI = "http://www.idpf.org/2007/opf";
 
 	/// <summary>
 	/// DC 规范的命名空间。
@@ -43,6 +43,19 @@ static class EPubXml
 	public static XmlElement CreateOPFElement(XmlDocument doc, string qualifiedName)
 	{
 		return doc.CreateElement(qualifiedName, OPFNamespaceURI);
+	}
+
+	/// <summary>
+	/// 给指定的元素添加 OPF 命名空间下的属性，输出时带 <c>opf:</c> 前缀。
+	/// </summary>
+	/// <param name="element">要添加属性的元素。</param>
+	/// <param name="name">属性名。</param>
+	/// <param name="value">属性值。</param>
+	public static void SetOPFAttribute(XmlElement element, string name, string value)
+	{
+		XmlAttribute attribute = element.OwnerDocument!.CreateAttribute("opf", name, OPFNamespaceURI);
+		attribute.Value = value;
+		element.Attributes.Append(attribute);
 	}
 
 	/// <summary>

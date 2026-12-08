@@ -16,7 +16,6 @@ public sealed class PasswordBookTests
 		Assert.True(book.Remember("pwd"));
 
 		Assert.True(book.Changed);
-		Assert.Equal(1, book.Recalled);
 		PasswordUsage usage = Assert.Single(book.History);
 		Assert.Equal("pwd", usage.Password);
 		Assert.Equal(1, usage.Uses);

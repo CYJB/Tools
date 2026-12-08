@@ -69,10 +69,6 @@ sealed class DecryptCommand : AsyncCommand<DecryptCommand.Settings>
 		[CommandOption("-d|--depth <N>")]
 		public int? Depth { get; init; }
 
-		[Description("下一层解成功后就删掉中间的加密产物（源文件不动），省磁盘。")]
-		[CommandOption("--clean-intermediates")]
-		public bool CleanIntermediates { get; init; }
-
 		[Description("只识别加密方式和结构，不落盘。")]
 		[CommandOption("--dry-run")]
 		public bool DryRun { get; init; }
@@ -98,6 +94,7 @@ sealed class DecryptCommand : AsyncCommand<DecryptCommand.Settings>
 		AutoDecryptConfig config = holder.Config;
 		int depth = Math.Max(1, settings.Depth ?? (config.MaxDepth > 0 ? config.MaxDepth : 5));
 		string output = Path.GetFullPath(settings.Output ?? Path.Combine(directory, "_decrypted"));
+		int maxPasswords = Math.Max(1, config.MaxPasswords);
 		PasswordBook book = new(config.Passwords);
 		List<string> explicitPasswords = [.. (settings.Passwords ?? []).Where(p => !string.IsNullOrEmpty(p))];
 
@@ -105,8 +102,8 @@ sealed class DecryptCommand : AsyncCommand<DecryptCommand.Settings>
 		AnsiConsole.MarkupLine($"[green]输出目录：[/]{output.EscapeMarkup()}");
 		AnsiConsole.MarkupLine($"[green]密码候选：[/]{book.Candidates(explicitPasswords).Count} 个"
 			+ $"（命令行 {explicitPasswords.Count} 个，历史 {book.History.Count} 个）");
-		AnsiConsole.MarkupLine($"[green]级联层数：[/]{depth}{(settings.DryRun ? "（只识别，不落盘）" : "")}"
-			+ $"{(settings.CleanIntermediates ? "，解完下一层就删中间产物" : "")}");
+		AnsiConsole.MarkupLine($"[green]级联层数：[/]{depth}"
+			+ (settings.DryRun ? "（只识别，不落盘）" : "，解完一层就删掉中间产物（源文件不动）"));
 		AnsiConsole.WriteLine();
 
 		AutoDecryptEngine engine = new(book);
@@ -118,7 +115,6 @@ sealed class DecryptCommand : AsyncCommand<DecryptCommand.Settings>
 			MaxDepth = depth,
 			Passwords = explicitPasswords,
 			DryRun = settings.DryRun,
-			CleanIntermediates = settings.CleanIntermediates,
 		}, message => AnsiConsole.MarkupLine($"[grey]{message.EscapeMarkup()}[/]"), cancellationToken);
 
 		if (report.Rows.Count > 0)
@@ -159,12 +155,21 @@ sealed class DecryptCommand : AsyncCommand<DecryptCommand.Settings>
 		{
 			AnsiConsole.MarkupLine($"[green]已删掉 {report.Cleaned} 个中间产物[/]（源文件未动）");
 		}
-		if (report.Remembered > 0 && !settings.DryRun)
+		if (book.Changed && !settings.DryRun)
 		{
-			// 能解开的密码记进历史，下次不用再传。
+			// 跑完了统一写一次：解开的密码记进历史（带使用次数），超上限的按 LRU 淘汰。
+			// 上限不是硬要求：只在写配置时裁，读到超量的配置照样全拿去当候选。
+			int evicted = book.Trim(maxPasswords);
 			config.Passwords = [.. book.History];
 			holder.Save();
-			AnsiConsole.MarkupLine($"[green]已把 {report.Remembered} 个新密码记入历史：[/]{configPath.EscapeMarkup()}");
+			string message = report.Remembered > 0
+				? $"已把 {report.Remembered} 个新密码记入历史"
+				: "已更新历史密码的使用次数";
+			if (evicted > 0)
+			{
+				message += $"，按 LRU 淘汰了 {evicted} 个";
+			}
+			AnsiConsole.MarkupLine($"[green]{message}：[/]{configPath.EscapeMarkup()}");
 		}
 		if (report.HasFailure)
 		{

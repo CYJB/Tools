@@ -22,7 +22,10 @@
 ├── compress-media.cs / .md     # 图片/视频压缩
 ├── convert-media.cs            # 音频转 mp3、图片转 png/jpg
 ├── convert2utf8.cs             # 文本文件转 UTF-8
-├── pack-epub.cs / .md          # 漫画打包 epub
+├── novel-format.cs / .md       # 按 pack-epub 的规则整理 txt（原地改写，备份为 .bak）
+├── novel-text.md               # 小说 txt 的文本规范（清洗、章节划分、词表，两个工具共用）
+├── pack-epub.cs / .md          # 漫画 / txt 小说打包 epub
+├── split-epub.cs / .md         # 合订 epub 按目录拆成多本
 ├── pg.cs                       # 按站点生成固定密码
 ├── recognize-contents.cs / .md # 图片识别书籍目录（ollama）
 ├── rename.cs                   # 重命名图片/视频
@@ -30,7 +33,7 @@
 ├── utils/                      # 共享工具库 → utils/CONTEXT.md
 ├── web/                        # Web 工具 → web/CONTEXT.md
 ├── project/                    # .csproj（仅用于 IDE 智能提示）
-├── tests/                      # 测试（audiobook 端到端、lrc 单元）→ tests/*/CONTEXT.md
+├── tests/                      # 测试（audiobook/lrc/auto-decrypt/novel）→ tests/*/CONTEXT.md
 ├── images/                     # 文档图片
 ├── Tools.sln                   # VS 解决方案
 └── omnisharp.json              # OmniSharp 配置
@@ -42,7 +45,9 @@
 
 | 脚本 | 说明 | 依赖的 utils 模块 |
 |:----:|------|:------------------:|
-| `pack-epub.cs` | 漫画打包 epub，支持压缩和自动添加到 Calibre | 7z, calibre, compress, config-holder, epub, file, task, video |
+| `pack-epub.cs` | 漫画 / txt 小说打包 epub，小说支持章节划分、格式化、去广告、混淆文本还原，漫画支持压缩和自动添加到 Calibre | 7z, calibre, compress, config-holder, epub, file, novel, task, video |
+| `novel-format.cs` | 按 pack-epub 处理单个 txt 时的同一套逻辑整理 txt（编码识别、去广告、混淆还原、章节划分），输出「书名 / 作者 / 简介 / 带完整卷名的顶格章节标题 / 两个全角空格缩进的正文」，图片统一成 `![](...)`，原地改写并备份为 `.bak`；词表与 pack-epub 共用 `lexicon.json` | file, novel |
+| `split-epub.cs` | 合订 epub 按目录拆成多本（顶层目录项 = 一卷），生成的 epub 与 pack-epub 的格式、样式一致；单本 epub 也可以按同样规则重新打包 | epub, file, image |
 | `recognize-contents.cs` | 通过 ollama 大模型识别图片中的目录并重命名文件 | config-holder |
 | `rename.cs` | 重命名目录里的图片和视频，可选把文件数、总大小加到目录名后 | image, video |
 | `convert-media.cs` | 把 flac/wav/wv 转成 320Kbps mp3，jp2/heic/webp 转成 png（`--image-format jpg` 可转 jpg） | file, task, video |
@@ -51,7 +56,7 @@
 | `calibre-backup.cs` | 将 calibre 书库加密压缩并备份到百度网盘（`restore` 恢复书库、`clear-history` 清理历史记录） | 7z, baidu-pan, config-holder, md5, string |
 | `compress-media.cs` | 根据分辨率压缩图片和视频 | compress, console, task |
 | `audiobook.cs` | 把目录下的音频合并成带章节的 m4b（`merge`，同名 lrc 一起写进容器），也可以查看（`info`）、导出（`export`）和修改（`apply`）元数据与章节 | console, file, lrc, process, task, video |
-| `auto-decrypt.cs` | 扫描目录，按结构挑解密方式（ZIP 信封的 WinZip AES、7z/RAR 及分卷），用命令行或历史密码猜；解出来的内层容器可按 `-d` 级联 | 7z, file, config-holder + `utils/auto-decrypt/` |
+| `auto-decrypt.cs` | 扫描目录，按结构挑解密方式（ZIP 信封/伪装 mp4 的 WinZip AES、ZipCrypto、ZIP 分卷、7z/RAR 及分卷、tar 外壳），用命令行或历史密码猜；解出来的内层容器可按 `-d` 级联，解完一层就删掉中间产物（源文件不动），结果目录会压平（单目录结果直接提到 `_decrypted` 下）；历史密码带成功使用次数，超过 `MaxPasswords`（默认 100）按 LRU 淘汰 | 7z, file, config-holder + `utils/auto-decrypt/` |
 
 入口只需要 `#:include` 直接依赖的模块，间接依赖由各模块自己 `#:include`（因此同一个文件可能被多次引入，编译时的 CS2002 警告属正常现象）。详见 [utils/CONTEXT.md](utils/CONTEXT.md)。
 
@@ -63,12 +68,13 @@
 
 ## 测试
 
-三个 xUnit 测试工程：
+四个 xUnit 测试工程：
 
 ```powershell
 dotnet test tests/audiobook/Audiobook.Tests.csproj     # audiobook 端到端，需要 ffmpeg，约 1 分半
 dotnet test tests/lrc/Lrc.Tests.csproj                 # utils/lrc.cs 单元测试，不需要 ffmpeg，不到 1 秒
 dotnet test tests/auto-decrypt/AutoDecrypt.Tests.csproj # 解密逻辑（夹具） + 命令行，需要 7z 和 SDK 10.0.300+
+dotnet test tests/novel/Novel.Tests.csproj             # 小说章节划分/文本清洗单元测试 + pack-epub / novel-format 命令行端到端，约 15 秒
 ```
 
 `tests/audiobook` 是**端到端**测试：夹具用 `dotnet build audiobook.cs -o <临时目录>` 构建出真实的可执行文件再调用，而不是把源码编进测试程序集（`audiobook.cs` 有顶层语句，一个程序集里只能有一份）。ffmpeg 优先用 `utils/ffmpeg/` 下自带的，找不到时回退到 PATH，所以在 Windows 和 macOS 上都能跑。详见 [tests/audiobook/CONTEXT.md](tests/audiobook/CONTEXT.md)。

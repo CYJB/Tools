@@ -37,6 +37,11 @@
 	<Compile Include="../utils/epub/xml.cs" />
 	<Compile Include="../utils/file.cs" />
 	<Compile Include="../utils/image.cs" />
+	<Compile Include="../utils/novel/lexicon.cs" />
+	<Compile Include="../utils/novel/text.cs" />
+	<Compile Include="../utils/novel/chapters.cs" />
+	<Compile Include="../utils/novel/reader.cs" />
+	<Compile Include="../utils/process.cs" />
 	<Compile Include="../utils/task.cs" />
 	<Compile Include="../utils/video.cs" />
   </ItemGroup>

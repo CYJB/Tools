@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env -S dotnet --
+#!/usr/bin/env -S dotnet --
 #:include xml.cs
 #nullable enable
 
@@ -17,6 +17,14 @@ class EPubNavigation
 	/// 导航 XML 节点。
 	/// </summary>
 	private readonly XmlElement navMapNode;
+	/// <summary>
+	/// 表示导航深度的 meta 节点。
+	/// </summary>
+	private readonly XmlElement depthMeta;
+	/// <summary>
+	/// 当前的导航深度。
+	/// </summary>
+	private int maxDepth = 1;
 	/// <summary>
 	/// 导航的索引。
 	/// </summary>
@@ -51,6 +59,7 @@ class EPubNavigation
 		head.AppendChild(meta);
 		meta.SetAttribute("name", "dtb:depth");
 		meta.SetAttribute("content", "1");
+		depthMeta = meta;
 
 		meta = EPubXml.CreateNCXElement(document, "meta");
 		head.AppendChild(meta);
@@ -68,11 +77,14 @@ class EPubNavigation
 		docTitle.AppendChild(text);
 		text.InnerText = title;
 
-		var docAuthor = EPubXml.CreateNCXElement(document, "docAuthor");
-		ncx.AppendChild(docAuthor);
-		text = EPubXml.CreateNCXElement(document, "text");
-		docAuthor.AppendChild(text);
-		text.InnerText = author;
+		if (!string.IsNullOrEmpty(author))
+		{
+			var docAuthor = EPubXml.CreateNCXElement(document, "docAuthor");
+			ncx.AppendChild(docAuthor);
+			text = EPubXml.CreateNCXElement(document, "text");
+			docAuthor.AppendChild(text);
+			text.InnerText = author;
+		}
 
 		navMapNode = EPubXml.CreateNCXElement(document, "navMap");
 		ncx.AppendChild(navMapNode);
@@ -113,6 +125,12 @@ class EPubNavigation
 			}
 		}
 		navNode.AppendChild(CreateNavPoint(pageName, title));
+		int depth = 1 + (chapter?.Length ?? 0);
+		if (depth > maxDepth)
+		{
+			maxDepth = depth;
+			depthMeta.SetAttribute("content", depth.ToString());
+		}
 	}
 
 	/// <summary>
