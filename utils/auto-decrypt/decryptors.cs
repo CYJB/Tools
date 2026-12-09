@@ -339,7 +339,8 @@ public sealed class SevenZipDecryptor : SevenZBasedDecryptor
 		{
 			return probe.FirstFile;
 		}
-		// 分卷名字是标准的 名字.7z.001 时 7z 自己能顺着找后续卷；改过名的（例如 .001.TXT）就只能先拼起来。
+		// 分卷名字是标准的 名字.7z.001 时 7z 自己能顺着找后续卷；改过名的（例如 .001.TXT、
+		// 伪装成可执行文件的 名字.7z.exe）就只能先拼起来。
 		if (IsCanonicalVolume(probe.Unit))
 		{
 			return probe.FirstFile;
@@ -351,10 +352,19 @@ public sealed class SevenZipDecryptor : SevenZBasedDecryptor
 		return merged;
 	}
 
-	/// <summary>分卷名是不是 7z 认得的 <c>名字.7z.001</c> 形式。</summary>
+	/// <summary>
+	/// 分卷名是不是 7z 认得的 <c>名字.7z.001</c> 形式，而且各卷都在同一个目录里——
+	/// 7z 只会去首卷所在目录顺着找后续卷，跨目录成组时它找不到。
+	/// </summary>
 	private static bool IsCanonicalVolume(DecryptUnit unit)
 	{
-		return Path.GetFileName(unit.Files[0]).EndsWith(".7z.001", StringComparison.OrdinalIgnoreCase);
+		if (!Path.GetFileName(unit.Files[0]).EndsWith(".7z.001", StringComparison.OrdinalIgnoreCase))
+		{
+			return false;
+		}
+		string? directory = Path.GetDirectoryName(unit.Files[0]);
+		return unit.Files.All(file => string.Equals(Path.GetDirectoryName(file), directory,
+			StringComparison.OrdinalIgnoreCase));
 	}
 
 	/// <summary>把多个分卷按顺序拼成一个文件。</summary>

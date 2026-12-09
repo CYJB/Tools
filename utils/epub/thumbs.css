@@ -1,0 +1,75 @@
+/* 缩略图导航页的样式，只在生成导航页（pack-epub 的 --thumbs）时打包进 epub。 */
+
+body {
+  padding: 0.4em 1.1em 1.4em 1.1em;
+  margin: 0;
+  text-align: center;
+}
+
+h1 {
+  font-size: 1.4em;
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  margin: 0.5em 0 0.35em 0;
+}
+
+p.meta {
+  font-size: 0.8em;
+  letter-spacing: 0.1em;
+  opacity: 0.6;
+  margin: 0 0 1em 0;
+}
+
+hr {
+  border: 0;
+  border-top: 1px solid currentColor;
+  opacity: 0.18;
+  width: 30%;
+  margin: 0 auto 1.1em auto;
+}
+
+div.grid {
+  margin: 0 auto;
+  max-width: 34em;
+}
+
+/*
+ * 每格大小固定，所以行列都是对齐的矩形。
+ * 缩略图不裁切：按原图比例缩放到格子里，顶部对齐、水平居中，横竖图不同时两边留白。
+ */
+a.thumb {
+  display: inline-block;
+  width: 21%;
+  margin: 0 1% 0.9em 1%;
+  vertical-align: top;
+  text-decoration: none;
+  border: 0;
+  color: inherit;
+}
+
+a.thumb span.pic {
+  display: block;
+  height: 7em;
+  text-align: center;
+}
+
+a.thumb img {
+  /* max-width 和 max-height 同时生效时，浏览器会保持比例把图缩放到格子内。 */
+  display: block;
+  margin: 0 auto;
+  max-width: 100%;
+  max-height: 7em;
+  width: auto;
+  height: auto;
+  border-radius: 3px;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22);
+}
+
+a.thumb span.num {
+  display: block;
+  font-size: 0.66em;
+  line-height: 1.4;
+  letter-spacing: 0.08em;
+  opacity: 0.5;
+  margin-top: 0.2em;
+}

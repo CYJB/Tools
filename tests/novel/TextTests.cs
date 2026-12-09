@@ -103,6 +103,22 @@ public class TextTests
 	}
 
 	[Fact]
+	public void Clean_KeepsSemanticTagsButDropsEmptyOrUnbalancedOnes()
+	{
+		NovelLexicon lexicon = NovelLexicon.FromConfig(new NovelLexiconConfig
+		{
+			Ads = [@"\s*求书网\s*", @"\s*</?span\b[^>]*>"],
+		});
+		// 正文里的语义标签保留，无语义标签删掉、文字留下。
+		Assert.Equal("正文<strong>加粗</strong>，<em>斜体</em>。", NovelText.Clean("正文<strong>加粗</strong>，<em>斜体</em>。", lexicon));
+		Assert.Equal("span 里的话", NovelText.Clean("<span style=\"x\">span 里的话</span>", lexicon));
+		// 包在标签里的广告被删掉后，空标签对一起去掉。
+		Assert.Equal("他说道。", NovelText.Clean("他说道。<strong>求书网</strong>", lexicon));
+		// 只剩半个标签（广告把闭合标签吃掉）也不会留下 <strong>。
+		Assert.Equal("他说道。", NovelText.Clean("他说道。求书网<strong>", lexicon));
+	}
+
+	[Fact]
 	public void Clean_ConvertsSeparatorLines()
 	{
 		Assert.True(NovelText.IsSeparatorLine("——————————————————————————————————"));

@@ -68,6 +68,11 @@ sealed class PackCommand : AsyncCommand<PackCommand.Settings>
 		[DefaultValue(false)]
 		public bool Compress { get; init; }
 
+		[Description("生成缩略图导航页（只支持只包含图片的漫画），点击缩略图跳转到对应的页面。")]
+		[CommandOption("-t|--thumbs ")]
+		[DefaultValue(false)]
+		public bool Thumbs { get; init; }
+
 		[Description("将 epub 直接添加到指定 calibre 库，支持本地数据库路径，或内容服务器地址。")]
 		[CommandOption("--calibre-library")]
 		public string? CalibreLibrary { get; init; }
@@ -163,10 +168,14 @@ sealed class PackCommand : AsyncCommand<PackCommand.Settings>
 				{
 					var (author, title) = DetectBookInfo(Path.GetFileName(path), silent || !canPrompt);
 					EPubExporter exporter = new(settings.Output ?? GetEpubPath(path, title, author), title, author);
-					await PackComic(task.Path, exporter, compress, calibre);
+					await PackComic(task.Path, exporter, compress, settings.Thumbs, calibre);
 				}
 				else
 				{
+					if (settings.Thumbs)
+					{
+						AnsiConsole.MarkupLine("  [yellow]缩略图导航页只支持只包含图片的漫画，已忽略[/]");
+					}
 					await PackNovel(task.Path, settings, interactive, calibre);
 				}
 			}
@@ -627,7 +636,12 @@ sealed class PackCommand : AsyncCommand<PackCommand.Settings>
 	/// <summary>
 	/// 打包漫画。
 	/// </summary>
-	private async Task PackComic(string path, EPubExporter exporter, bool compress, Calibre? calibre)
+	/// <param name="path">漫画目录。</param>
+	/// <param name="exporter">epub 导出器。</param>
+	/// <param name="compress">是否压缩图片。</param>
+	/// <param name="thumbs">是否生成缩略图导航页。</param>
+	/// <param name="calibre">calibre 数据库。</param>
+	private async Task PackComic(string path, EPubExporter exporter, bool compress, bool thumbs, Calibre? calibre)
 	{
 		string[] allFiles = GetFiles(path);
 		// 记录压缩前的原始大小，用于写入 #original_size（单位 KB，按 1000 计算）。
@@ -650,81 +664,52 @@ sealed class PackCommand : AsyncCommand<PackCommand.Settings>
 				files = GetFiles(path).Where(f => ImageUtils.Ext.Contains(Path.GetExtension(f).ToLower())).ToArray();
 			}
 		}
-		await AnsiConsole.Status().StartAsync($"生成 epub...", async ctx =>
+		// 对文件排序，00 或 cover 在最前面，并计算每页的 id、标题和章节。
+		List<ComicPage> pages = CreateComicPages(SortComicFiles(files));
+		// 缩略图先写进临时目录，打包完再删掉。
+		string? thumbFolder = null;
+		try
 		{
-			// 对文件排序，00 或 cover 在最前面。
-			files.Sort((left, right) =>
+			if (thumbs)
 			{
-				bool leftCover = FileUtils.IsCoverFile(left);
-				bool rightCover = FileUtils.IsCoverFile(right);
-				if (leftCover == rightCover)
-				{
-					return left.CompareTo(right);
-				}
-				else if (leftCover)
-				{
-					return -1;
-				}
-				else
-				{
-					return 1;
-				}
-			});
-			// 检查章节标题
-			string[] chapters = DetectComicChapters(files);
-			bool hasCover = false;
-			for (int i = 0; i < files.Length; i++)
-			{
-				var file = files[i];
-				string pageId = Path.GetFileNameWithoutExtension(file);
-				string title = pageId;
-				string? navTitle = pageId;
-				var chapter = chapters[i];
-				// 导航标题不需要包含章节部分。
-				if (!string.IsNullOrEmpty(chapter))
-				{
-					navTitle = navTitle[(chapter.Length + 1)..];
-				}
-				bool isCover = FileUtils.IsCoverFile(file);
-				// 使用空格分割 id 和 title，要求 id 只包含索引。
-				// 避免误识别 xxx 01.jpg, xxx 02.jpg 等格式
-				int idx = navTitle.IndexOf(' ');
-				if (idx > 0 && IndexRegex.Match(navTitle[0..idx]).Success)
-				{
-					// pageId 中不需要包含额外的 title 部分。
-					pageId = pageId[..(pageId.Length - navTitle.Length + idx)];
-				}
-				else if (isCover)
-				{
-					// 不重复设置封面的标题。
-					if (hasCover)
-					{
-						navTitle = null;
-					}
-					else
-					{
-						navTitle = "封面";
-					}
-				}
-				Document doc = new();
-				Paragraph paragraph = new();
-				doc.Children.Add(paragraph);
-				Link img = new(true, file, pageId);
-				img.Attributes.Add("id", pageId);
-				if (isCover && !hasCover)
-				{
-					// 只使用首个封面。
-					img.Attributes.Add("cover", "");
-				}
-				paragraph.Children.Add(img);
-				exporter.AddPage(pageId, title, navTitle, doc, string.IsNullOrEmpty(chapter) ? null : new string[] { chapter });
-				if (isCover)
-				{
-					hasCover = true;
-				}
+				thumbFolder = await CreateThumbnails(pages);
 			}
-			exporter.Finish();
-		});
+			await AnsiConsole.Status().StartAsync($"生成 epub...", async ctx =>
+			{
+				// 缩略图导航页放在最前面，打开书就能看到全部图片。
+				if (thumbFolder != null)
+				{
+					exporter.AddThumbnailPage(pages.Select((page, index) => new ThumbnailItem(
+						Path.Combine(thumbFolder, GetThumbnailName(index)),
+						GetPagePath(page),
+						page.NavTitle ?? page.Id)).ToArray());
+				}
+				foreach (ComicPage page in pages)
+				{
+					Document doc = new();
+					Paragraph paragraph = new();
+					doc.Children.Add(paragraph);
+					Link img = new(true, page.FilePath, page.Id);
+					img.Attributes.Add("id", page.Id);
+					if (page.IsCover)
+					{
+						// 只使用首个封面。
+						img.Attributes.Add("cover", "");
+					}
+					paragraph.Children.Add(img);
+					exporter.AddPage(page.Id, page.Title, page.NavTitle, doc,
+						string.IsNullOrEmpty(page.Chapter) ? null : new string[] { page.Chapter });
+				}
+				exporter.Finish();
+			});
+		}
+		finally
+		{
+			if (thumbFolder != null)
+			{
+				Directory.Delete(thumbFolder, true);
+			}
+		}
 		if (calibre != null)
 		{
 			// 先只添加 epub：拿到书籍 ID 后立刻写入自定义元数据，
@@ -756,6 +741,131 @@ sealed class PackCommand : AsyncCommand<PackCommand.Settings>
 				}
 			}
 		}
+	}
+
+	/// <summary>
+	/// 返回页面的路径。
+	/// </summary>
+	/// <param name="page">页面。</param>
+	private static string GetPagePath(ComicPage page)
+	{
+		return $"page_{page.Id}.xhtml";
+	}
+
+	/// <summary>
+	/// 返回第 <paramref name="index"/> 个缩略图的文件名。
+	/// </summary>
+	/// <param name="index">缩略图的索引，从 0 开始。</param>
+	private static string GetThumbnailName(int index)
+	{
+		return (index + 1).ToString("D2", CultureInfo.InvariantCulture) + ".jpg";
+	}
+
+	/// <summary>
+	/// 生成全部页面的缩略图，缩略图按顺序命名为 01.jpg、02.jpg……
+	/// </summary>
+	/// <param name="pages">页面列表。</param>
+	/// <returns>存放缩略图的临时目录。</returns>
+	private static async Task<string> CreateThumbnails(List<ComicPage> pages)
+	{
+		string folder = Path.Combine(Path.GetTempPath(), "pack-epub", Guid.NewGuid().ToString("N"));
+		Directory.CreateDirectory(folder);
+		List<Func<TaskContext, Task>> tasks = [];
+		for (int i = 0; i < pages.Count; i++)
+		{
+			// 每个任务单独捕获自己的文件，避免共享循环变量。
+			string sourcePath = pages[i].FilePath;
+			string targetPath = Path.Combine(folder, GetThumbnailName(i));
+			string desc = Path.GetFileName(sourcePath).EscapeMarkup();
+			tasks.Add(ctx =>
+			{
+				ctx.Status($"生成缩略图 {desc}");
+				ImageUtils.CreateThumbnail(sourcePath, targetPath);
+				return Task.CompletedTask;
+			});
+		}
+		try
+		{
+			await TaskRun.RunAsync("生成缩略图", tasks);
+		}
+		catch (Exception)
+		{
+			Directory.Delete(folder, true);
+			throw;
+		}
+		return folder;
+	}
+
+	/// <summary>
+	/// 对漫画的文件排序，00 或 cover 在最前面。
+	/// </summary>
+	/// <param name="files">要排序的文件。</param>
+	/// <returns>排序后的文件。</returns>
+	private static string[] SortComicFiles(string[] files)
+	{
+		files.Sort((left, right) =>
+		{
+			bool leftCover = FileUtils.IsCoverFile(left);
+			bool rightCover = FileUtils.IsCoverFile(right);
+			if (leftCover == rightCover)
+			{
+				return left.CompareTo(right);
+			}
+			else if (leftCover)
+			{
+				return -1;
+			}
+			else
+			{
+				return 1;
+			}
+		});
+		return files;
+	}
+
+	/// <summary>
+	/// 计算每一页的 id、标题和章节。
+	/// </summary>
+	/// <param name="files">按顺序排列的图片。</param>
+	private static List<ComicPage> CreateComicPages(string[] files)
+	{
+		// 检查章节标题
+		string[] chapters = DetectComicChapters(files);
+		List<ComicPage> pages = new(files.Length);
+		bool hasCover = false;
+		for (int i = 0; i < files.Length; i++)
+		{
+			var file = files[i];
+			string pageId = Path.GetFileNameWithoutExtension(file);
+			string title = pageId;
+			string? navTitle = pageId;
+			var chapter = chapters[i];
+			// 导航标题不需要包含章节部分。
+			if (!string.IsNullOrEmpty(chapter))
+			{
+				navTitle = navTitle[(chapter.Length + 1)..];
+			}
+			bool isCover = FileUtils.IsCoverFile(file);
+			// 使用空格分割 id 和 title，要求 id 只包含索引。
+			// 避免误识别 xxx 01.jpg, xxx 02.jpg 等格式
+			int idx = navTitle.IndexOf(' ');
+			if (idx > 0 && IndexRegex.Match(navTitle[0..idx]).Success)
+			{
+				// pageId 中不需要包含额外的 title 部分。
+				pageId = pageId[..(pageId.Length - navTitle.Length + idx)];
+			}
+			else if (isCover)
+			{
+				// 不重复设置封面的标题。
+				navTitle = hasCover ? null : "封面";
+			}
+			pages.Add(new ComicPage(file, pageId, title, navTitle, chapter, isCover && !hasCover));
+			if (isCover)
+			{
+				hasCover = true;
+			}
+		}
+		return pages;
 	}
 
 	/// <summary>
@@ -929,6 +1039,17 @@ sealed class PackCommand : AsyncCommand<PackCommand.Settings>
 		public string? CalibreLibrary { get; set; }
 	}
 
+
+	/// <summary>
+	/// 漫画的页面。
+	/// </summary>
+	/// <param name="FilePath">图片的文件路径。</param>
+	/// <param name="Id">页面的 id。</param>
+	/// <param name="Title">页面的标题。</param>
+	/// <param name="NavTitle">导航中的标题，为 <c>null</c> 时不添加到导航。</param>
+	/// <param name="Chapter">页面所属的章节，为 <c>null</c> 时不属于任何章节。</param>
+	/// <param name="IsCover">页面是否是首个封面。</param>
+	private sealed record ComicPage(string FilePath, string Id, string Title, string? NavTitle, string? Chapter, bool IsCover);
 
 	/// <summary>
 	/// 打包类型。

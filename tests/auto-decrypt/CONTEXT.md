@@ -19,7 +19,9 @@ ZIP 的 AES 信封由 7-Zip 的 `-tzip -mem=AESxxx` 生成，是独立实现，�
 脚本再按需要平移 ZIP 内部偏移，模拟三种真实布局。`disguise/` 下的伪装 mp4 是脚本把 7-Zip 生成的
 普通 ZIP 改写成 ZIP64 形态（占位大小 + ZIP64 扩展字段 + ZIP64 记录/定位器）、再拼上假 mp4 宿主和
 尾部垃圾，这样几 KB 就能覆盖真实文件里那些「中央目录不在 `EOCD - cdSize` 上」的坑。
-`tar/volumes.tar` 就是 `7z a -ttar` 把 `volumes/secret.7z.00N` 打进去，对应「tar 外壳 + 加密分卷」的资源。
+`tar/volumes.tar` 就是 `7z a -ttar` 把 `volumes/secret.7z.00N` 打进去，对应「tar 外壳 + 加密分卷」的资源；
+`tar/v7.tar` 是把 `7z a -ttar` 的结果**抹掉 magic、按 V7 规则重算校验和**之后的样子——老式工具打出来的包
+257 字节处全是 0，探测只能靠校验和。
 
 | 夹具 | 覆盖点 |
 |:----:|--------|
@@ -35,6 +37,7 @@ ZIP 的 AES 信封由 7-Zip 的 `-tzip -mem=AESxxx` 生成，是独立实现，�
 | `disguise/split-001.mp4` / `split-002.mp4` | 两个伪装 mp4 各装一卷，解出来是同一个 7z 的 `231867.7z.00山1` / `231867.7z.002` |
 | `disguise/mp4-rar.mp4` | 伪装 mp4 + 尾部拼接的 RAR（签名后面还有垃圾） |
 | `tar/volumes.tar` | 第一层无密码的 tar，里面是加密的 7z 分卷（`553.tar` 那种资源的形态） |
+| `tar/v7.tar` | 老式 V7 tar（257 字节处没有 ustar magic，只能靠头部校验和认） |
 | `zipcrypto/zipcrypto.zip` | 传统 ZipCrypto：一个 STORED、一个 DEFLATE 成员 |
 | `splitzip/outer.zip` | ZipCrypto 外壳里装着「被切成两段的 zip」（外壳 + ZIP 分卷两级套） |
 
@@ -65,10 +68,20 @@ EOCD 之间，所以候选位置多了一个 `EOCD - 76 - cdSize`；记录本身
 7z；`MergesVolumePartsFromSeparateDisguisedMp4` 覆盖这个场景。
 
 **tar 的 magic 在文件头第 257 字节处，而且它不试密码。** POSIX ustar 和 GNU tar 的 `ustar` 都在 257，
-所以探测要读 272 字节；`ProbesTarShell` 钉的就是「装着 7z 的 tar 不能被当成尾部拼接的 7z」。
+所以探测要读整个 512 字节的头；`ProbesTarShell` 钉的就是「装着 7z 的 tar 不能被当成尾部拼接的 7z」。
+**老式 V7 tar 没有 magic**（257 字节处全是 0），下载站用老工具打包的资源里很常见，只能靠头部校验和认：
+148..156 这 8 字节按空格算、整个 512 字节头求和，等于头里记的八进制校验和，外加 typeflag / size 也要像 tar。
+认不出来的话 7z 解出来的 tar 就停在原地，整条级联断在这一层——`ProbesOldStyleTarWithoutMagic`
+（`tar/v7.tar`，生成脚本把 7-Zip 的 ustar 抹掉再重算校验和）和 `CascadesThroughOldStyleTarInsideSevenZip` 钉这条。
 tar 没有加密字段，`TarDecryptor` 把 `CanBeEncrypted` 关掉，只解一次、报告里写「（无需密码）」，
 密码留给里层的 7z 分卷；`CascadesThroughTarIntoEncryptedVolumes` 走完整链路，
 `CascadesThroughZipIntoTar` 覆盖「外层 ZIP 里套 tar」时 `ProbablyContainer` 也要认得出 tar。
+
+**首卷可以伪装成 `名字.7z.exe`。** 站点把 `.7z.001` 改成 `.7z.exe` 骗下载工具，后续卷仍是 `.7z.002`。
+`UnitScanner` 去掉最后一层扩展名之后看剩下的部分是不是以 `.7z` / `.zip` 结尾，再靠首卷的压缩包签名
+把「真的自解压 exe（`MZ` 头）」挡回去；`ExtractsVolumesWithExeDisguisedFirstPart` 走完整链路。
+这种名字 7z 不认（它会先按 PE 去认，报「不是 PE 包」），`IsCanonicalVolume` 只认 `.7z.001` 且各卷同目录，
+所以它们要拼成临时 `.7z` 才能解——测试里顺带断言临时文件清干净了。
 
 **删中间产物是按「这一层解成功就删它自己的输入」实现的，而且是默认行为。** 深度 > 0 的单位一成功
 就删掉 `unit.Files`（它就是这一层的容器；各层单位对文件是划分关系，不会误删别人还要用的），

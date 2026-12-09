@@ -58,7 +58,7 @@ sealed class RecognizeContentsCommand : AsyncCommand<RecognizeContentsCommand.Se
 		[CommandOption("-m|--model <MODEL>")]
 		public string? Model { get; init; }
 
-		[Description("开启思考模式，可指定程度（low/medium/high）。默认关闭。")]
+		[Description("开启思考模式，可指定程度（low/medium/high）。默认关闭（明确发送 think:false）。")]
 		[CommandOption("--think <LEVEL>")]
 		public string? Think { get; init; }
 
@@ -66,7 +66,7 @@ sealed class RecognizeContentsCommand : AsyncCommand<RecognizeContentsCommand.Se
 		[CommandOption("--retries <COUNT>")]
 		public int Retries { get; init; } = 3;
 
-		[Description("单次识别的超时秒数，默认 300 秒。")]
+		[Description("单次识别的超时秒数（含把图片编码进模型的时间），默认 300 秒。")]
 		[CommandOption("--timeout <SECONDS>")]
 		public int Timeout { get; init; } = 300;
 
@@ -92,21 +92,23 @@ sealed class RecognizeContentsCommand : AsyncCommand<RecognizeContentsCommand.Se
 		你是漫画杂志目录页（目次）的转录工具。请把图中的作品条目逐条转录为 JSON 数组。
 
 		每条记录有两个字段：
-		- PageId：该作品起始页的页码，即该条目所在行最右侧那个黑色圆形（或方框、色块）里的粗体数字，例如图中印着 003 就写 3。
+		- PageId：该作品起始页的页码，也就是印在该条目旁边的那个数字。页码不一定在最右侧：有的排在行尾，有的排在作品名上方或下方，藏在圆圈、方框、色块、装饰横线里。页码一般是 1～4 位数字，例如图中印着 005 就写 5。
 		- Title：作品名。如果作品名下面还有一行副标题（通常被 ～ 或 — 之类的符号包住），用一个空格把它接在作品名后面，合并成一行。{chapterRule}
 
 		必须遵守：
-		1. 严格按图中从上到下的顺序输出全部条目，条数要与图中作品条目数一致，不要遗漏、合并或重复。
-		2. PageId 取的是「页码」，不是序号，也不是「第16話」这类话数；一行里出现多个数字时，只取最右侧那个表示页面位置的数字。
-		3. Title 必须逐字转录图中原文（日文或繁体中文），禁止翻译、改写、润色；除上面要求的话数外，不要包含作者名、「原案協力」等内容。
-		4. 页码写成纯整数，去掉前导零。
+		1. 严格按图中从上到下的顺序输出全部条目，条数要与图中作品条目数一致，不要遗漏、合并或重复；「目次」「INDEX」「CONTENTS」这类标题本身不算条目。
+		2. PageId 取的是「页码」，不是序号，也不是「第16話」这类话数；同一行里出现多个数字时，只取表示页面位置的那个。
+		3. Title 逐字转录图中原文（日文或繁体中文），禁止翻译、改写、润色；除上面要求的话数外，不要包含作者名、「原案協力」这类信息，也不要包含页码本身。
+		4. 页码写成纯整数，去掉前导零（005 写作 5）。
 		5. 只输出 JSON 数组，不要输出解释文字，不要输出 Markdown 代码块。
 		""";
 
 	/// <summary>
 	/// 标题末尾追加话数时追加在提示词里的说明。
+	/// 要点：很多目录页把「第N話」单独排成一行（夹在页码与作品名之间），
+	/// 模型容易把它当成排版噪声丢掉，所以这里要明确「单独一行也要接上」。
 	/// </summary>
-	private const string ChapterRule = "如果条目里还有「第16話」这类话数（通常在作品名下方，或位于行的开头、末尾），把它接在标题的最后，各部分之间用一个空格分隔，例如「東京黑盒子 ～虐待狂教授的困難事件報告～ 第16話」；有多话时按图中顺序用「、」连接。";
+	private const string ChapterRule = "如果条目里还有「第1話」这类话数，**即使它在图中是单独一行**（通常夹在页码与作品名之间，或位于行的开头、末尾），也必须接在标题的最后，各部分之间用一个空格分隔，例如「東京黑盒子 ～虐待狂教授的困難事件報告～ 第16話」；同一作品有多话时按图中顺序用「、」连接。没有话数就不要编。";
 
 	/// <summary>
 	/// 不需要话数时追加在提示词里的说明。
@@ -130,7 +132,7 @@ sealed class RecognizeContentsCommand : AsyncCommand<RecognizeContentsCommand.Se
 					["type"] = "integer",
 					["minimum"] = 0,
 					["maximum"] = 99999,
-					["description"] = "该作品起始页的页码，取目录行最右侧色块中的数字",
+					["description"] = "该作品起始页的页码，印在条目旁边的数字（不一定在最右侧）",
 				},
 				["Title"] = new JsonObject
 				{
@@ -205,13 +207,14 @@ sealed class RecognizeContentsCommand : AsyncCommand<RecognizeContentsCommand.Se
 			return 1;
 		}
 
-		var api = GetOllamaApi(settings.Model, out var model);
+		var timeoutSeconds = Math.Clamp(settings.Timeout, 10, 3600);
+		var api = GetOllamaApi(settings.Model, timeoutSeconds, out var model);
 		var imageBase64 = Convert.ToBase64String(await File.ReadAllBytesAsync(path, cancellationToken));
 		var maxAttempts = Math.Clamp(settings.Retries, 1, 10);
-		var timeoutSeconds = Math.Clamp(settings.Timeout, 10, 3600);
 		List<Result>? items = null;
 		List<Result>? rejected = null;
 		string? problem = null;
+		var emptyOutput = false;
 		await AnsiConsole.Status().StartAsync("正在识别目录...", async ctx =>
 		{
 			for (var attempt = 1; attempt <= maxAttempts && items is null; attempt++)
@@ -246,6 +249,7 @@ sealed class RecognizeContentsCommand : AsyncCommand<RecognizeContentsCommand.Se
 				if (!TryParseResults(output, out var parsed, out var parseError))
 				{
 					problem = parseError;
+					emptyOutput = string.IsNullOrWhiteSpace(output);
 					ctx.Status($"第 {attempt} 次输出无法解析，正在重试...");
 					continue;
 				}
@@ -282,6 +286,10 @@ sealed class RecognizeContentsCommand : AsyncCommand<RecognizeContentsCommand.Se
 				Render(rejected, files, 0);
 			}
 			AnsiConsole.MarkupLine("[yellow]可以试着调整提示词，例如：dotnet run recognize-contents.cs -- <path> \"页码是右侧圆形里的数字\"[/]");
+			if (emptyOutput)
+			{
+				AnsiConsole.MarkupLine("[yellow]模型一个字都没输出：多半是思考模式把 token 预算烧光了（这工具默认已关闭思考，别再传 --think），或者当前模型根本不支持图片（换 -m 试试）。[/]");
+			}
 			return 1;
 		}
 
@@ -379,7 +387,7 @@ sealed class RecognizeContentsCommand : AsyncCommand<RecognizeContentsCommand.Se
 	/// <summary>
 	/// 返回 ollama API。
 	/// </summary>
-	private static OllamaApiClient GetOllamaApi(string? model, out string selectedModel)
+	private static OllamaApiClient GetOllamaApi(string? model, int timeoutSeconds, out string selectedModel)
 	{
 		var saveConfig = false;
 		var config = configHolder.Config;
@@ -407,7 +415,16 @@ sealed class RecognizeContentsCommand : AsyncCommand<RecognizeContentsCommand.Se
 			configHolder.Save();
 		}
 		selectedModel = config.Model;
-		return new OllamaApiClient(config.OllamaUri, config.Model);
+		// OllamaSharp 自建的 HttpClient 超时只有 90 秒左右，而「编码」一张 2698×3840 的
+		// 目录页在显存被别的程序占着的时候要两三分钟，请求会在出结果前就被掐断。
+		// 这里自己传 HttpClient，把超时放到脚本自己的超时之上，
+		// 这样什么时候停由 --timeout 说了算，报错信息也不会张冠李戴。
+		var httpClient = new HttpClient
+		{
+			BaseAddress = new Uri(config.OllamaUri),
+			Timeout = TimeSpan.FromSeconds(timeoutSeconds + 60),
+		};
+		return new OllamaApiClient(httpClient, config.Model, null);
 	}
 
 	/// <summary>
@@ -415,6 +432,7 @@ sealed class RecognizeContentsCommand : AsyncCommand<RecognizeContentsCommand.Se
 	/// </summary>
 	private static Chat CreateChat(OllamaApiClient api, string? think)
 	{
+		var level = NormalizeThink(think);
 		var chat = new Chat(api)
 		{
 			Options = new RequestOptions
@@ -423,16 +441,44 @@ sealed class RecognizeContentsCommand : AsyncCommand<RecognizeContentsCommand.Se
 				TopP = 1,
 				TopK = 1,
 				RepeatPenalty = 1,
-				NumCtx = 8192,
+				// 目录页图片本身就要吃掉约 4.4k 个 token（2698×3840 的一页），
+				// 8192 的上下文只够再输出三千多个 token；开思考时这点余量必然被打满，
+				// 于是 done_reason 变成 length、content 为空，所以开思考时放大上下文。
+				NumCtx = level is null ? 8192 : 16384,
 				NumPredict = 4096,
 				Seed = 42,
 			},
 		};
-		if (!string.IsNullOrWhiteSpace(think))
+		if (level is null)
 		{
-			chat.Think = think;
+			// 必须显式发 think:false。qwen3.5 这类模型默认就开着思考，
+			// 而转录任务它会在思考里反复自我怀疑（「あとがき 到底算不算第6話」之类），
+			// 把输出预算全烧在思考上，最终 content 是空字符串——看起来就像「模型没有输出」。
+			chat.Think = false;
+		}
+		else
+		{
+			chat.Think = level;
 		}
 		return chat;
+	}
+
+	/// <summary>
+	/// 规范化 <c>--think</c> 的取值：返回 null 表示关闭思考，否则返回 ollama 认识的
+	/// <c>true</c> 或思考程度（<c>low</c>/<c>medium</c>/<c>high</c>）。
+	/// </summary>
+	private static string? NormalizeThink(string? think)
+	{
+		var level = think?.Trim().ToLowerInvariant();
+		if (string.IsNullOrEmpty(level) || level is "off" or "none" or "false" or "no" or "0")
+		{
+			return null;
+		}
+		if (level is "on" or "true" or "yes" or "1")
+		{
+			return "true";
+		}
+		return level;
 	}
 
 	/// <summary>

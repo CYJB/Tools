@@ -334,6 +334,35 @@ public class ChapterTests
 	}
 
 	[Fact]
+	public void Parse_DropsTrailingSeparator()
+	{
+		// 章节结尾的装饰性横线没有意义，丢掉。
+		NovelBook book = Parse(
+			"第一章 开端", "", "　　第一段。", "", "------------", "",
+			"第二章 继续", "", "　　第二段。", "", "------------");
+		Assert.Equal(2, book.Chapters.Count);
+		Assert.Equal(new[] { "第一段。" }, book.Chapters[0].Paragraphs);
+		Assert.Equal(new[] { "第二段。" }, book.Chapters[1].Paragraphs);
+	}
+
+	[Fact]
+	public void Parse_DropsChapterWithOnlySeparator()
+	{
+		// 只有一条横线的「章节」（书首那条装饰线）不算章节，也不报空章节。
+		NovelBook book = Parse("第一章 开端", "", "------------", "", "第二章 继续", "　　正文。");
+		Assert.Single(book.Chapters);
+		Assert.Equal("第二章 继续", book.Chapters[0].Title);
+		Assert.Equal(0, book.EmptyChapters);
+	}
+
+	[Fact]
+	public void Parse_KeepsSeparatorInsideChapter()
+	{
+		NovelBook book = Parse("第一章 开端", "　　第一段。", "", "------------", "", "　　第二段。");
+		Assert.Contains(NovelText.SeparatorMark, book.Chapters[0].Paragraphs);
+	}
+
+	[Fact]
 	public void Parse_KeepsBlankBetweenTwoParagraphs()
 	{
 		// 只有两段时，没法判断是不是「每段都空一行」的排版，按真正的空行处理。

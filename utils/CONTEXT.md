@@ -14,7 +14,7 @@
 | `calibre` | Calibre 数据库和内容服务器交互 |
 | `baidu-pan` | 百度网盘接入（`BaiduPan`，具体实现在子目录） |
 | `video` / `ffmpeg` | [Xabe.FFmpeg](https://github.com/tomaszzmuda/Xabe.FFmpeg) 封装、视频扩展名、ffmpeg/ffprobe 路径（`VideoUtils.FFmpegPath`，按平台选择 `ffmpeg.exe` 或 `ffmpeg`） |
-| `image` | ImageMagick 封装、图片扩展名与 MagickFormat 映射（`ImageUtils`） |
+| `image` | ImageMagick 封装、图片扩展名与 MagickFormat 映射、缩略图生成（`ImageUtils`） |
 | `task` | 多线程任务执行与取消辅助（`TaskRun.RunAsync`；没有交互式终端时自动退化成逐行输出） |
 | `process` | 外部进程执行（`ProcessRun.RunAsync`），事件式读取输出以支持逐行解析进度，非 0 退出码抛异常，取消时杀掉进程树；可选工作目录和输出编码（7z 走 GBK）。`audiobook`、`convert-media`、`7z`、`calibre` 都走它 |
 | `file` | 文件操作工具（封面判断、安全删除、脚本目录、相对路径，`FileUtils`） |
@@ -33,11 +33,11 @@
 
 `pack-epub`（只写）、`split-epub`（读 + 写）的子目录实现。写出来的结构和样式就是本仓库的「标准 epub」：
 `mimetype` → `META-INF/container.xml` → `metadata.opf` / `toc.ncx` / `css/main.css` / `title.xhtml` /
-`page_01.xhtml`… / `images/`，细节见 [split-epub.md](../split-epub.md)。
+`page_01.xhtml`… / `images/`，有缩略图导航页时再加 `thumbs.xhtml` / `css/thumbs.css` / `thumbs/`，细节见 [split-epub.md](../split-epub.md)。
 
 | 文件 | 说明 |
 |:----:|------|
-| `exporter.cs` | epub 导出器（组装整本书），`EPubExporter` |
+| `exporter.cs` | epub 导出器（组装整本书），`EPubExporter`、`ThumbnailItem` |
 | `importer.cs` | 标准 epub（EPUB 2/3）的读取与页面转换：`EPubReader` 解析容器 / 元数据 / 清单 / 书脊 / `toc.ncx` 或导航文档，`EPubPage` + `EPubBlock` 是页面里的段落 / 图片 / 空行 / 标题，`EPubImageStore` 把图片解到临时目录，`EPubPageBuilder` 把页面转成 `Cyjb.Markdown.Document` 交给 `EPubExporter` |
 | `metadata.cs` | epub 元数据（标题、作者等），`EPubMetadata` |
 | `navigation.cs` | epub 导航/目录 |
@@ -45,6 +45,7 @@
 | `xml.cs` | XML 工具函数，`EPubXml` |
 | `container.xml` | epub 容器模板（静态，运行时按源码路径读取） |
 | `main.css` | epub 样式（静态，运行时按源码路径读取） |
+| `thumbs.css` | 缩略图导航页的样式：固定格子的缩略图网格（静态，只在 `EPubExporter.AddThumbnailPage` 时读取并打包） |
 
 `importer.cs` 自己 `#:include exporter.cs`（`Cyjb.Markdown` 由后者声明），所以引用它时不要再声明这个包。
 

@@ -53,6 +53,65 @@ public sealed class UnitScanTests
 	}
 
 	/// <summary>
+	/// 首卷被改名成 <c>Bamunn.7z.exe</c>（让下载工具当成可执行文件）、后续卷还是 <c>Bamunn.7z.002</c>：
+	/// 要合成一组；名字不是 7z 认得的 <c>.7z.001</c>，所以解压前还得先拼起来。
+	/// </summary>
+	[Fact]
+	public void GroupsExeDisguisedFirstVolume()
+	{
+		string workspace = TestPaths.NewWorkspace("scan-exe");
+		try
+		{
+			File.Copy(TestPaths.Fixture("volumes/plain.7z.001"), Path.Combine(workspace, "Bamunn.7z.exe"));
+			File.Copy(TestPaths.Fixture("volumes/plain.7z.002"), Path.Combine(workspace, "Bamunn.7z.002"));
+
+			DecryptUnit unit = Assert.Single(UnitScanner.Scan(workspace, false));
+			Assert.True(unit.IsVolumes);
+			Assert.Equal(2, unit.Files.Count);
+			Assert.EndsWith("Bamunn.7z.exe", unit.FirstFile);
+			Assert.Equal("Bamunn", unit.BaseName);
+			ArchiveProbe probe = ArchiveProber.Probe(unit);
+			Assert.Equal(ContainerKind.SevenZip, probe.Kind);
+			Assert.IsType<SevenZipDecryptor>(Decryptors.Select(probe));
+		}
+		finally
+		{
+			TestPaths.Cleanup(workspace);
+		}
+	}
+
+	/// <summary>
+	/// 单独一个 <c>名字.7z.exe</c> 没有后续卷，不能当分卷；真的是可执行文件（<c>MZ</c> 头）时
+	/// 也不算——那种文件由「尾部拼接的 7z」那条路处理。
+	/// </summary>
+	[Fact]
+	public void DoesNotGroupExeFirstVolumeWithoutArchiveSignature()
+	{
+		string workspace = TestPaths.NewWorkspace("scan-exe-single");
+		try
+		{
+			File.Copy(TestPaths.Fixture("volumes/plain.7z.001"), Path.Combine(workspace, "lone.7z.exe"));
+			DecryptUnit lone = Assert.Single(UnitScanner.Scan(workspace, false));
+			Assert.False(lone.IsVolumes);
+
+			// 真的可执行文件：MZ 头，内容里没有压缩包签名。
+			File.WriteAllBytes(Path.Combine(workspace, "fake.7z.exe"), "MZ not a volume"u8.ToArray());
+			File.Copy(TestPaths.Fixture("volumes/plain.7z.002"), Path.Combine(workspace, "fake.7z.002"));
+			List<DecryptUnit> units = UnitScanner.Group(
+			[
+				Path.Combine(workspace, "fake.7z.exe"),
+				Path.Combine(workspace, "fake.7z.002"),
+			]);
+			Assert.Equal(2, units.Count);
+			Assert.All(units, u => Assert.False(u.IsVolumes));
+		}
+		finally
+		{
+			TestPaths.Cleanup(workspace);
+		}
+	}
+
+	/// <summary>
 	/// 伪装 mp4 里解出来的两卷：001 的名字被改成夹了汉字的写法、两卷还落在不同目录里。
 	/// 只看同一目录分不出组，级联时必须允许跨目录合并。
 	/// </summary>
@@ -150,6 +209,51 @@ public sealed class UnitScanTests
 		Assert.Equal(ContainerKind.Tar, probe.Kind);
 		Assert.Equal(0, probe.SignatureOffset);
 		Assert.IsType<TarDecryptor>(Decryptors.Select(probe));
+	}
+
+	/// <summary>
+	/// 老式 V7 tar 没有 ustar magic（257 字节处全是 0），只能靠头部校验和认出来。
+	/// 认不出来时 7z 解出来的 tar 就停在原地，整条级联断在这一层（真实资源里很常见）。
+	/// </summary>
+	[Fact]
+	public void ProbesOldStyleTarWithoutMagic()
+	{
+		string path = TestPaths.Fixture("tar/v7.tar");
+		byte[] head = new byte[8];
+		using (FileStream stream = File.OpenRead(path))
+		{
+			stream.Seek(257, SeekOrigin.Begin);
+			stream.ReadExactly(head);
+		}
+		// 夹具必须是 V7 形态，否则这个用例测的还是 ustar 那条路。
+		Assert.False(head.AsSpan(0, 5).SequenceEqual("ustar"u8));
+		Assert.True(ArchiveProber.HasTarSignature(path));
+
+		ArchiveProbe probe = ArchiveProber.Probe(Single(path));
+		Assert.Equal(ContainerKind.Tar, probe.Kind);
+		Assert.IsType<TarDecryptor>(Decryptors.Select(probe));
+	}
+
+	/// <summary>全 0 的文件、普通文本都不能被当成 tar。</summary>
+	[Fact]
+	public void DoesNotTakePlainFilesForTar()
+	{
+		string workspace = TestPaths.NewWorkspace("scan-not-tar");
+		try
+		{
+			string empty = Path.Combine(workspace, "empty.bin");
+			File.WriteAllBytes(empty, new byte[1024]);
+			Assert.False(ArchiveProber.HasTarSignature(empty));
+
+			string text = Path.Combine(workspace, "note.txt");
+			File.WriteAllText(text, "hello, this is not a tar archive at all");
+			Assert.False(ArchiveProber.HasTarSignature(text));
+			Assert.Equal(ContainerKind.Unknown, ArchiveProber.Probe(Single(text)).Kind);
+		}
+		finally
+		{
+			TestPaths.Cleanup(workspace);
+		}
 	}
 
 	/// <summary>普通文本文件认不出来，交给「跳过」分支。</summary>

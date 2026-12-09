@@ -148,6 +148,36 @@ public sealed class EngineTests
 		}
 	}
 
+	/// <summary>
+	/// 首卷是伪装成可执行文件的 <c>Bamunn.7z.exe</c>、后续卷是 <c>Bamunn.7z.002</c>：
+	/// 名字不是 7z 认得的 <c>.7z.001</c>，要先把两卷拼成临时 7z 才能解（直接交给 7z 会报「不是 PE 包」）。
+	/// </summary>
+	[SevenZFact]
+	public async Task ExtractsVolumesWithExeDisguisedFirstPart()
+	{
+		string workspace = TestPaths.NewWorkspace("engine-exe-volumes");
+		try
+		{
+			File.Copy(TestPaths.Fixture("volumes/plain.7z.001"), Path.Combine(workspace, "Bamunn.7z.exe"));
+			File.Copy(TestPaths.Fixture("volumes/plain.7z.002"), Path.Combine(workspace, "Bamunn.7z.002"));
+			AutoDecryptReport report = await RunAsync(workspace, new PasswordBook(), []);
+
+			Assert.Equal(1, report.Succeeded);
+			Assert.Contains("2 个分卷", report.Rows[0].Source);
+			Assert.Equal("volume payload one",
+				File.ReadAllText(Path.Combine(workspace, "_out", "Bamunn", "readme.txt")));
+			// 两卷都是源文件，不能删；拼出来的临时 7z 要清掉。
+			Assert.Equal(0, report.Cleaned);
+			Assert.True(File.Exists(Path.Combine(workspace, "Bamunn.7z.exe")));
+			Assert.True(File.Exists(Path.Combine(workspace, "Bamunn.7z.002")));
+			Assert.Empty(Directory.GetFiles(Path.Combine(workspace, "_out"), "~auto-decrypt-*"));
+		}
+		finally
+		{
+			TestPaths.Cleanup(workspace);
+		}
+	}
+
 	/// <summary>改名后的分卷（.001.txt）：必须先把各卷拼起来才能解。</summary>
 	[SevenZFact]
 	public async Task ExtractsRenamedVolumeParts()
@@ -554,6 +584,40 @@ public sealed class EngineTests
 				Path.Combine(workspace, "_out", "outer", "readme.txt")));
 			// 中间两层的 tar 和两卷 7z 都删掉，只剩叶子文件。
 			Assert.Equal(3, report.Cleaned);
+		}
+		finally
+		{
+			TestPaths.Cleanup(workspace);
+		}
+	}
+
+	/// <summary>
+	/// 7z 里装着老式 V7 tar（没有 ustar magic）：只能靠头部校验和认出 tar，认不出来就停在 tar
+	/// 这一层——真实资源里 <c>NO.237.7z</c> 解出 <c>NO.237.tar</c> 之后卡住就是这种形态。
+	/// </summary>
+	[SevenZFact]
+	public async Task CascadesThroughOldStyleTarInsideSevenZip()
+	{
+		string workspace = TestPaths.NewWorkspace("engine-v7tar");
+		try
+		{
+			string build = Path.Combine(workspace, "build");
+			Directory.CreateDirectory(build);
+			File.Copy(TestPaths.Fixture("tar/v7.tar"), Path.Combine(build, "NO.237.tar"));
+			(int exitCode, string output) = TestPaths.Run(TestPaths.SevenZPath!,
+				["a", "-t7z", "-mx=0", "NO.237.7z", "NO.237.tar", "-mtm=off", "-mtc=off", "-mta=off"], build);
+			Assert.True(exitCode == 0, output);
+			File.Copy(Path.Combine(build, "NO.237.7z"), Path.Combine(workspace, "NO.237.7z"));
+
+			AutoDecryptReport report = await RunAsync(workspace, new PasswordBook(), []);
+
+			Assert.Equal(2, report.Succeeded);
+			Assert.Equal(0, report.Failed);
+			Assert.Contains(report.Rows, row => row.Mechanism == "tar");
+			Assert.Equal("old style tar payload", File.ReadAllText(
+				Path.Combine(workspace, "_out", "title", "readme.txt")));
+			// 7z 解出来的 tar 是中间产物，摊开之后就删掉。
+			Assert.Equal(1, report.Cleaned);
 		}
 		finally
 		{

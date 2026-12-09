@@ -401,10 +401,24 @@ public static class NovelParser
 			{
 				return;
 			}
+			// 章节结尾的装饰性横线（例如「------------」）没有意义，直接去掉；
+			// 去掉后就空了的章节（书首那条横线）不算章节，也不再报「空章节」。
+			bool hadParagraphs = current.Paragraphs.Count > 0;
+			while (current.Paragraphs.Count > 0 && current.Paragraphs[^1] == NovelText.SeparatorMark)
+			{
+				current.Paragraphs.RemoveAt(current.Paragraphs.Count - 1);
+				if (current.BlankBefore.Count > 0)
+				{
+					current.BlankBefore.RemoveAt(current.BlankBefore.Count - 1);
+				}
+			}
 			if (current.Paragraphs.Count == 0)
 			{
-				book.EmptyChapters++;
-				book.Warnings.Add($"忽略空章节：{current.Title}（第 {current.LineNumber} 行）");
+				if (!hadParagraphs)
+				{
+					book.EmptyChapters++;
+					book.Warnings.Add($"忽略空章节：{current.Title}（第 {current.LineNumber} 行）");
+				}
 			}
 			else
 			{

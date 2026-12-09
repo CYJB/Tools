@@ -89,6 +89,18 @@ public static class NovelText
 	/// </summary>
 	private static readonly Regex CjkBar = new(@"(?<=[\u4E00-\u9FFF])[|｜](?=[\u4E00-\u9FFF])", Options);
 	/// <summary>
+	/// 空的语义标签对：包在里面的广告被删掉后会剩下 <c>&lt;strong&gt;&lt;/strong&gt;</c> 这种残渣。
+	/// </summary>
+	private static readonly Regex EmptyTag = new(
+		@"\s*<(strong|b|em|i|u|s|del|ins|mark|sub|sup)\b[^>]*>\s*</\1>",
+		Options | RegexOptions.IgnoreCase);
+	/// <summary>
+	/// 语义标签（成对时保留，只有半个时丢掉）。
+	/// </summary>
+	private static readonly Regex SemanticTag = new(
+		@"</?(strong|b|em|i|u|s|del|ins|mark|sub|sup)\b[^>]*>",
+		Options | RegexOptions.IgnoreCase);
+	/// <summary>
 	/// 汉字、全角标点和引号之间的空白。
 	/// </summary>
 	private static readonly Regex CjkGap = new($@"(?<={CjkChars})[ \t\u00A0\u3000]+(?={CjkChars})", Options);
@@ -197,7 +209,42 @@ public static class NovelText
 			isSeparator = true;
 			return SeparatorMark;
 		}
-		return guard.Restore(value);
+		// 语义标签里包着的广告被删掉后会留下空标签对（<strong></strong>），顺手去掉。
+		return BalanceTags(EmptyTag.Replace(guard.Restore(value), ""));
+	}
+
+	/// <summary>
+	/// 去掉不成对的语义标签：广告规则可能吃掉一半标签（<c>&lt;strong&gt;求书网&lt;/strong&gt;</c> 只剩开头），
+	/// 成对的标签保留，只有半个的整个丢掉（文字不动）。
+	/// </summary>
+	private static string BalanceTags(string text)
+	{
+		if (!text.Contains('<') || !text.Contains('>'))
+		{
+			return text;
+		}
+		Dictionary<string, int> balance = new(StringComparer.OrdinalIgnoreCase);
+		foreach (Match match in SemanticTag.Matches(text))
+		{
+			bool closing = match.Value.StartsWith("</", StringComparison.Ordinal);
+			string name = match.Groups[1].Value;
+			balance[name] = balance.GetValueOrDefault(name) + (closing ? -1 : 1);
+		}
+		bool unbalanced = false;
+		foreach (int count in balance.Values)
+		{
+			if (count != 0)
+			{
+				unbalanced = true;
+				break;
+			}
+		}
+		if (!unbalanced)
+		{
+			return text;
+		}
+		return SemanticTag.Replace(text, match =>
+			balance[match.Groups[1].Value] == 0 ? match.Value : "");
 	}
 
 	/// <summary>
@@ -217,11 +264,13 @@ public static class NovelText
 		private const char End = '\uE001';
 
 		/// <summary>
-		/// 需要原样保留的行内标记。注释、<c>&lt;script&gt;</c>、<c>&lt;style&gt;</c> 不在此列，
-		/// 它们是抓取网页留下的垃圾，交给词表的广告规则删掉。
+		/// 需要原样保留的行内标记。注释、<c>&lt;script&gt;</c>、<c>&lt;style&gt;</c>、链接、
+		/// 以及 <c>&lt;span&gt;</c>/<c>&lt;font&gt;</c>/<c>&lt;p&gt;</c> 这类无语义的标签不在此列，
+		/// 它们是抓取网页留下的垃圾，交给词表的广告规则删掉；<c>&lt;strong&gt;</c>/<c>&lt;em&gt;</c>
+		/// 这类语义标签保留。
 		/// </summary>
 		private static readonly Regex Markup = new(
-			@"<(?!\/?(?:script|style)\b|!--)[^<>\n]+>|!?\[[^\[\]\n]*\]\([^()\n]*\)",
+			@"<(?!\/?(?:script|style|a|span|font|p|div|br|center|small|big)\b|!--)[^<>\n]+>|!?\[[^\[\]\n]*\]\([^()\n]*\)",
 			RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
 		/// <summary>

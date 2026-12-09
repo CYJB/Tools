@@ -60,6 +60,12 @@ public static class UnitScanner
 	/// <summary>分卷基名里要再剥一层的压缩包扩展名。</summary>
 	private static readonly string[] ArchiveExtensions = [".7z", ".zip", ".rar"];
 
+	/// <summary>
+	/// 首卷可以被伪装成 <c>名字.7z.exe</c> 的压缩包类型。这类分卷拼起来就是完整的归档，
+	/// 两种都能靠「拼成一条流」还原；RAR 的分卷各卷有自己的头，拼不起来，不在这里处理。
+	/// </summary>
+	private static readonly string[] DisguisableExtensions = [".7z", ".zip"];
+
 	/// <summary>扫描目录。</summary>
 	public static List<DecryptUnit> Scan(string directory, bool recursive)
 	{
@@ -78,18 +84,22 @@ public static class UnitScanner
 	{
 		List<string> singles = [];
 		Dictionary<string, List<(int Index, string File)>> groups = new(StringComparer.OrdinalIgnoreCase);
+		// 伪装成可执行文件的首卷（名字.7z.exe）：先记下它属于哪一组，等分卷收齐了再挂上去。
+		Dictionary<string, string> disguisedFirst = new(StringComparer.OrdinalIgnoreCase);
 		foreach (string file in files)
 		{
 			string name = Path.GetFileName(file);
 			Match match = VolumePattern.Match(name);
 			if (!match.Success)
 			{
+				if (TryGetDisguisedFirstVolume(name, out string disguisedStem))
+				{
+					disguisedFirst.TryAdd(KeyOf(file, disguisedStem, "", crossDirectories), file);
+				}
 				singles.Add(file);
 				continue;
 			}
-			string key = string.Join('\u0000',
-				crossDirectories ? "" : Path.GetDirectoryName(file) ?? "",
-				match.Groups["stem"].Value, match.Groups["tail"].Value);
+			string key = KeyOf(file, match.Groups["stem"].Value, match.Groups["tail"].Value, crossDirectories);
 			if (!groups.TryGetValue(key, out List<(int Index, string File)>? list))
 			{
 				list = [];
@@ -98,10 +108,18 @@ public static class UnitScanner
 			list.Add((VolumeIndexOf(match), file));
 		}
 		List<DecryptUnit> units = [];
-		foreach (List<(int Index, string File)> list in groups.Values)
+		HashSet<string> attached = new(StringComparer.OrdinalIgnoreCase);
+		foreach ((string key, List<(int Index, string File)> list) in groups)
 		{
 			list.Sort((a, b) => a.Index.CompareTo(b.Index));
 			bool hasFirst = list.Any(p => p.Index == 1);
+			if (!hasFirst && disguisedFirst.TryGetValue(key, out string? disguised))
+			{
+				// 有些站点把首卷改名成 名字.7z.exe（让下载工具以为是可执行文件），后续卷仍是 名字.7z.002。
+				list.Insert(0, (1, disguised));
+				attached.Add(disguised);
+				hasFirst = true;
+			}
 			if (!hasFirst || list.Count == 1)
 			{
 				// 缺首卷或只有一卷：按单文件处理，认不出来会在报告里说明。
@@ -121,10 +139,35 @@ public static class UnitScanner
 				Files = [.. list.Select(p => p.File)],
 			});
 		}
-		units.AddRange(singles.Select(Single));
+		units.AddRange(singles.Where(file => !attached.Contains(file)).Select(Single));
 		// 顺序只影响报告的可读性，按文件名排一下，保证多跑几次结果一致。
 		units.Sort((a, b) => string.Compare(a.FirstFile, b.FirstFile, StringComparison.OrdinalIgnoreCase));
 		return units;
+	}
+
+	/// <summary>
+	/// 分卷组的分组键：目录（允许跨目录时为空）+ 去掉序号和扩展名的名字 + 名字后面的扩展名。
+	/// </summary>
+	private static string KeyOf(string file, string stem, string tail, bool crossDirectories)
+	{
+		return string.Join('\u0000', crossDirectories ? "" : Path.GetDirectoryName(file) ?? "", stem, tail);
+	}
+
+	/// <summary>
+	/// 认「伪装成别的类型的首卷」：去掉最后一层扩展名之后，剩下的部分以 <c>.7z</c> / <c>.zip</c> 结尾
+	/// （<c>Bamunn.7z.exe</c> → <c>Bamunn.7z</c>）。
+	/// </summary>
+	/// <remarks>
+	/// 真正的 7z 自解压 exe 也长这样，但它的文件头是 <c>MZ</c>、没有压缩包签名，分组时的
+	/// <see cref="ArchiveProber.HasArchiveSignature"/> 会把它挡回去，仍旧按「尾部拼接的 7z」单独处理。
+	/// </remarks>
+	private static bool TryGetDisguisedFirstVolume(string fileName, out string stem)
+	{
+		// 去掉 .exe 之后剩下的部分必须本身就是「名字.7z」这种带压缩包扩展名的形式。
+		stem = Path.GetFileNameWithoutExtension(fileName);
+		string extension = Path.GetExtension(stem);
+		return extension.Length > 0
+			&& DisguisableExtensions.Contains(extension, StringComparer.OrdinalIgnoreCase);
 	}
 
 	/// <summary>单文件单位。</summary>
@@ -198,11 +241,23 @@ public static class ArchiveProber
 	private static readonly byte[] ZipLocalSignature = [0x50, 0x4B, 0x03, 0x04];
 	/// <summary>
 	/// tar 的 magic：在文件头第 257 字节处，POSIX ustar 写的是 <c>ustar\0</c>、GNU tar 写的是
-	/// <c>ustar  \0</c>，前 5 字节都是 <c>ustar</c>。老式的 V7 tar 没有 magic，认不出来。
+	/// <c>ustar  \0</c>，前 5 字节都是 <c>ustar</c>。
 	/// </summary>
 	private static readonly byte[] TarSignature = [0x75, 0x73, 0x74, 0x61, 0x72];
 	/// <summary><see cref="TarSignature"/> 在文件头里的偏移。</summary>
 	private const int TarSignatureOffset = 257;
+	/// <summary>tar 文件头（一个块）的长度：老式 V7 tar 没有 magic，只能读到整个头再验校验和。</summary>
+	private const int TarHeaderLength = 512;
+	/// <summary>tar 头里校验和字段的位置和长度。</summary>
+	private const int TarChecksumOffset = 148;
+	/// <summary>tar 头里校验和字段的长度。</summary>
+	private const int TarChecksumLength = 8;
+	/// <summary>tar 头里 size 字段的位置和长度（一样要是八进制，才像个头）。</summary>
+	private const int TarSizeOffset = 124;
+	/// <summary>tar 头里 size 字段的长度。</summary>
+	private const int TarSizeLength = 12;
+	/// <summary>tar 头里 typeflag 的位置。</summary>
+	private const int TarTypeFlagOffset = 156;
 
 	/// <summary>找尾部拼接的容器时认的签名（7z / RAR4 / RAR5）。</summary>
 	private static readonly byte[][] TrailingSignatures = [SevenZSignature, Rar4Signature, Rar5Signature];
@@ -218,7 +273,7 @@ public static class ArchiveProber
 			Unit = unit,
 			TotalLength = unit.Files.Sum(f => new FileInfo(f).Length),
 		};
-		byte[] head = ReadHead(unit.FirstFile, TarSignatureOffset + TarSignature.Length);
+		byte[] head = ReadHead(unit.FirstFile, TarHeaderLength);
 		if (StartsWith(head, SevenZSignature))
 		{
 			probe.Kind = ContainerKind.SevenZip;
@@ -302,17 +357,89 @@ public static class ArchiveProber
 			|| StartsWith(head, Rar5Signature) || StartsWith(head, ZipLocalSignature);
 	}
 
-	/// <summary>文件是不是 tar（magic 在头部 257 字节处）。</summary>
+	/// <summary>文件是不是 tar（magic 在头部 257 字节处，老式 V7 tar 靠校验和认）。</summary>
 	public static bool HasTarSignature(string path)
 	{
-		return HasTarSignature(ReadHead(path, TarSignatureOffset + TarSignature.Length));
+		return HasTarSignature(ReadHead(path, TarHeaderLength));
 	}
 
 	/// <summary>字节头里的 257 字节处是不是 tar 的 magic。</summary>
 	private static bool HasTarSignature(ReadOnlySpan<byte> head)
 	{
-		return head.Length >= TarSignatureOffset + TarSignature.Length
-			&& head.Slice(TarSignatureOffset).StartsWith(TarSignature);
+		if (head.Length < TarHeaderLength)
+		{
+			return false;
+		}
+		return head.Slice(TarSignatureOffset).StartsWith(TarSignature) || IsV7TarHeader(head);
+	}
+
+	/// <summary>
+	/// 老式 V7 tar 没有 magic（257 字节处全是 0），只能靠头部的校验和认：
+	/// 把 148..156 这 8 字节当成空格、把整个 512 字节头加起来，正好等于头里记的八进制校验和。
+	/// </summary>
+	/// <remarks>
+	/// 真实的资源里很常见（下载站用老工具打包），认不出来时整条级联就停在 tar 这一层；
+	/// 校验和是 6 位八进制、还要和 512 字节的和相等，普通文件凑出来的概率可以忽略。
+	/// </remarks>
+	private static bool IsV7TarHeader(ReadOnlySpan<byte> head)
+	{
+		// 全 0 的块是 tar 的结尾标记，不是文件头。
+		if (head.IndexOfAnyExcept((byte)0) < 0)
+		{
+			return false;
+		}
+		// typeflag 和 size 也要长得像 tar：前者是 '0'..'7' / '\0' 或 GNU 的扩展标记，后者是八进制。
+		if (!IsTarTypeFlag(head[TarTypeFlagOffset])
+			|| !TryParseTarOctal(head.Slice(TarSizeOffset, TarSizeLength), out _)
+			|| !TryParseTarOctal(head.Slice(TarChecksumOffset, TarChecksumLength), out long stored))
+		{
+			return false;
+		}
+		long sum = 0;
+		for (int i = 0; i < TarHeaderLength; i++)
+		{
+			// 校验和字段自己按空格算（V7 的约定）。
+			sum += i >= TarChecksumOffset && i < TarChecksumOffset + TarChecksumLength ? 32 : head[i];
+		}
+		return sum == stored;
+	}
+
+	/// <summary>tar 的 typeflag 是不是合法值（V7 的 '0' / '\0' / '1' / '2'，GNU 和 POSIX 又多几个）。</summary>
+	private static bool IsTarTypeFlag(byte flag)
+	{
+		return flag is 0 or (byte)'0' or (byte)'1' or (byte)'2' or (byte)'3' or (byte)'4' or (byte)'5'
+			or (byte)'6' or (byte)'7' or (byte)'x' or (byte)'g' or (byte)'L' or (byte)'K' or (byte)'S';
+	}
+
+	/// <summary>
+	/// 按八进制解析 tar 头里的数字字段。字段是 8 / 12 字节固定宽度，常见两种写法：
+	/// 前面补 0（<c>%06o\0 </c>、7-Zip 的 <c>%07o\0</c>）和前面补空格，所以两种补位都要跳过，
+	/// 遇到补位就说明数字到这儿结束了。
+	/// </summary>
+	private static bool TryParseTarOctal(ReadOnlySpan<byte> field, out long value)
+	{
+		value = 0;
+		int digits = 0;
+		foreach (byte b in field)
+		{
+			if (b is >= (byte)'0' and <= (byte)'7')
+			{
+				value = (value * 8) + (b - '0');
+				digits++;
+				continue;
+			}
+			if (b is 0 or (byte)' ')
+			{
+				if (digits == 0)
+				{
+					// 前导补位，接着找数字。
+					continue;
+				}
+				break;
+			}
+			return false;
+		}
+		return digits > 0;
 	}
 
 	/// <summary>

@@ -95,4 +95,23 @@ public class FormatTests(PackEnv env)
 		env.RunFormatOk(txt, "--silent", "--lexicon", lexicon);
 		Assert.Equal(first, File.ReadAllText(txt));
 	}
+
+	[Fact]
+	public void WritesSuspectsFile()
+	{
+		string dir = env.NewDir("suspects");
+		// suspects 只用来提示，不动正文。
+		string lexicon = WriteLexicon(env, dir, """{ "suspects": ["首发"] }""");
+		string txt = env.WriteText(Path.Combine(dir, "示例书名.txt"),
+			"示例书名\n\n第一章 开端\n\n　　他终于首发出场了。\n　　这是普通正文。\n");
+		env.RunFormatOk(txt, "--silent", "--lexicon", lexicon);
+
+		Assert.Equal(
+			"示例书名\n\n第一章 开端\n\n　　他终于首发出场了。\n　　这是普通正文。\n",
+			File.ReadAllText(txt));
+		string suspects = File.ReadAllText(txt + ".suspects.txt");
+		Assert.Contains("首发", suspects);
+		Assert.Contains("疑似广告", suspects);
+		Assert.DoesNotContain("普通正文", suspects);
+	}
 }

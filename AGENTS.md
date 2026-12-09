@@ -45,7 +45,7 @@
 
 | 脚本 | 说明 | 依赖的 utils 模块 |
 |:----:|------|:------------------:|
-| `pack-epub.cs` | 漫画 / txt 小说打包 epub，小说支持章节划分、格式化、去广告、混淆文本还原，漫画支持压缩和自动添加到 Calibre | 7z, calibre, compress, config-holder, epub, file, novel, task, video |
+| `pack-epub.cs` | 漫画 / txt 小说打包 epub，小说支持章节划分、格式化、去广告、混淆文本还原，漫画支持压缩、缩略图导航页和自动添加到 Calibre | 7z, calibre, compress, config-holder, epub, file, novel, task, video |
 | `novel-format.cs` | 按 pack-epub 处理单个 txt 时的同一套逻辑整理 txt（编码识别、去广告、混淆还原、章节划分），输出「书名 / 作者 / 简介 / 带完整卷名的顶格章节标题 / 两个全角空格缩进的正文」，图片统一成 `![](...)`，原地改写并备份为 `.bak`；词表与 pack-epub 共用 `lexicon.json` | file, novel |
 | `split-epub.cs` | 合订 epub 按目录拆成多本（顶层目录项 = 一卷），生成的 epub 与 pack-epub 的格式、样式一致；单本 epub 也可以按同样规则重新打包 | epub, file, image |
 | `recognize-contents.cs` | 通过 ollama 大模型识别图片中的目录并重命名文件 | config-holder |

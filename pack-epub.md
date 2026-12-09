@@ -31,6 +31,8 @@ title.xhtml              # 第一页：书名 / 作者 / 简介 / 封面
 page_01.xhtml            # 每个章节一页，编号从 01 起
 page_02.xhtml
 images/…                 # 封面等图片（有封面时）
+thumbs.xhtml             # 漫画的缩略图导航页（只有 --thumbs 时才有），见下文
+thumbs/…                 # 缩略图（只有 --thumbs 时才有）
 ```
 
 | 文件 | 内容 |
@@ -40,6 +42,8 @@ images/…                 # 封面等图片（有封面时）
 | `title.xhtml` | `<h1>` 书名、`<p class="center">作者：xxx</p>`（没有作者时省略）、简介段落（**只有第一段**带 `简介：` 前缀，后面的直接写 `<p>`）、`<img class="cover" src="images/…">`（没有封面时省略） |
 | `page_NN.xhtml` | `<h2>` 章节标题（没有章节标题的短篇不写 `<h2>`，只在 `<title>` 里保留）、每行正文一个 `<p>`、章节内的空行是 `<p><br/></p>`、分隔线是 `<hr/>` |
 | `css/main.css` | 正文 `text-indent: 2em`、两端对齐；`h1`/`h2` 居中；`.center` / `.cover` 等辅助类 |
+| `thumbs.xhtml` | 缩略图导航页：`<h1>` 书名、`<p class="meta">作者 · 共 N 页</p>`、`<hr/>`、`<div class="grid">` 里每张缩略图是一个 `<a class="thumb" href="page_NN.xhtml">`，只引用 `css/thumbs.css` |
+| `css/thumbs.css` | 缩略图导航页专用的样式（网格、等高拼贴），只在生成导航页时打包 |
 
 几点约定：
 
@@ -77,6 +81,26 @@ images/…                 # 封面等图片（有封面时）
 
 打包漫画时，目录中的非图片文件（例如视频、说明文本）会保持原样，不会被压缩或添加到 epub 中。如果设置自动添加到 Calibre，它们会作为数据文件添加到相应书籍的数据目录内。
 
+### 缩略图导航页（`--thumbs`）
+
+```powershell
+dotnet run pack-epub.cs -- myComic --thumbs
+```
+
+加上 `--thumbs` 会给漫画生成一个缩略图导航页，列全书所有图片的缩略图，点击缩略图跳到对应页面：
+
+```text
+thumbs.xhtml            # 导航页：书名 / 作者·页数 / 缩略图网格，点击跳转
+css/thumbs.css          # 导航页专用的样式，只有生成导航页时才打包
+thumbs/01.jpg           # 缩略图（原图比例，最长边 320px，没有 EXIF 等附加信息）
+thumbs/02.jpg …
+```
+
+- 导航页排在**书脊最前面**，打开书先看到全部图片；`toc.ncx` 里也会多一条「目录」指向它。
+- 页面是**漫画模式**（只包含图片），因此只对「目录里只有图片」的漫画有效——txt 小说加 `--thumbs` 只会提示一句然后忽略。
+- 缩略图只缩小不放大（原图小于 320px 时按原尺寸），JPEG 质量 82，全书 20 页大约 0.5 MB。
+- 样式是独立的 `css/thumbs.css`，不影响正文的 `css/main.css`；缩略图按原图比例缩放**到固定大小的格子里**（不裁切），横竖图会在格子里两侧或上下留白，行、列都是对齐的。
+
 ## 添加到 Calibre 时的自定义元数据
 
 > 只对漫画设置；txt 小说的 epub 只会作为普通书籍添加。
@@ -107,6 +131,7 @@ images/…                 # 封面等图片（有封面时）
 
 - `-s, --silent`：静默打包，不询问作者和标题，也不做其它交互式优化。
 - `-c, --compress`：压缩漫画，减少 epub 尺寸；原图片会压缩为 7z。
+- `-t, --thumbs`：给漫画生成缩略图导航页（见[缩略图导航页](#缩略图导航页---thumbs)），只对只包含图片的漫画有效。
 - `-a, --auto-add`：自动添加到之前指定的 Calibre 数据库中。
 - `--calibre-library`：将 epub 直接添加到指定 calibre 库，支持本地数据库路径，或内容服务器地址。
 - `--encoding`：强制 txt 的编码，例如 `utf-8`、`gb18030`、`gbk`、`big5`。不指定时自动识别（BOM → 严格 UTF-8 → GB18030 兜底）。

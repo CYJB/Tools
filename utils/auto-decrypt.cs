@@ -451,7 +451,7 @@ public sealed class AutoDecryptEngine(PasswordBook passwords, Action<string>? on
 		string file = unit.FirstFile;
 		try
 		{
-			// 7z / RAR / ZIP 的签名在文件头，tar 的 magic 在头部 257 字节处。
+			// 7z / RAR / ZIP 的签名在文件头；tar 的 magic 在头部 257 字节处（老式 V7 tar 没有 magic，按校验和认）。
 			if (ArchiveProber.HasArchiveSignature(file) || ArchiveProber.HasTarSignature(file))
 			{
 				return true;

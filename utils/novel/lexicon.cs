@@ -65,6 +65,10 @@ public sealed class NovelLexicon
 	/// </summary>
 	private readonly List<Regex> adRules = [];
 	/// <summary>
+	/// 疑似广告规则：不清洗，只用来找出需要人工确认的行。
+	/// </summary>
+	private readonly List<Regex> suspectRules = [];
+	/// <summary>
 	/// 整词替换表，按插入顺序执行（key 不区分大小写）。
 	/// </summary>
 	private readonly Dictionary<string, WordRule> words = new(StringComparer.OrdinalIgnoreCase);
@@ -109,6 +113,27 @@ public sealed class NovelLexicon
 	/// 词表里配置的广告规则（清洗时把命中的内容删掉）。
 	/// </summary>
 	public IReadOnlyList<Regex> AdRules => adRules;
+
+	/// <summary>
+	/// 词表里配置的疑似广告规则（不清洗，只用来提示人工确认）。
+	/// </summary>
+	public IReadOnlyList<Regex> SuspectRules => suspectRules;
+
+	/// <summary>
+	/// 判断一行是否疑似广告（规则放宽，可能有误判，需要人工确认）。
+	/// </summary>
+	/// <param name="text">要判断的文本。</param>
+	public bool IsSuspect(string text)
+	{
+		foreach (Regex rule in suspectRules)
+		{
+			if (rule.IsMatch(text))
+			{
+				return true;
+			}
+		}
+		return false;
+	}
 
 	/// <summary>
 	/// 词表是否包含任何还原规则。
@@ -353,6 +378,21 @@ public sealed class NovelLexicon
 				Warnings.Add($"忽略无效的广告规则 {pattern}：{ex.Message}");
 			}
 		}
+		foreach (string pattern in config.Suspects ?? [])
+		{
+			if (string.IsNullOrWhiteSpace(pattern))
+			{
+				continue;
+			}
+			try
+			{
+				suspectRules.Add(new Regex(pattern, RegexOptions.IgnoreCase | RegexOptions.Compiled));
+			}
+			catch (ArgumentException ex)
+			{
+				Warnings.Add($"忽略无效的疑似广告规则 {pattern}：{ex.Message}");
+			}
+		}
 	}
 
 	/// <summary>
@@ -405,6 +445,12 @@ public sealed class NovelLexiconConfig
 	/// </summary>
 	[JsonPropertyName("ads")]
 	public List<string>? Ads { get; set; }
+
+	/// <summary>
+	/// 疑似广告正则：不清洗，只用来列出需要人工确认的行。可以比 <see cref="Ads"/> 放宽。
+	/// </summary>
+	[JsonPropertyName("suspects")]
+	public List<string>? Suspects { get; set; }
 }
 
 /// <summary>

@@ -21,6 +21,7 @@
 
 using System.ComponentModel;
 using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
 using Spectre.Console;
@@ -73,6 +74,11 @@ sealed class FormatCommand : Command<FormatCommand.Settings>
 	/// 输出里分隔线的写法。
 	/// </summary>
 	private static readonly string SeparatorLine = new('—', 20);
+
+	/// <summary>
+	/// 疑似广告清单最多列多少种，避免文件太大。
+	/// </summary>
+	private const int MaxSuspectLines = 300;
 
 	/// <summary>
 	/// <c>&lt;img&gt;</c> 标签。
@@ -159,6 +165,23 @@ sealed class FormatCommand : Command<FormatCommand.Settings>
 			return 1;
 		}
 
+		// 疑似广告：列出来给人确认，不改文件内容。
+		Dictionary<string, int> suspects = CollectSuspects(book, lexicon);
+		string? suspectsPath = null;
+		if (suspects.Count > 0)
+		{
+			suspectsPath = path + ".suspects.txt";
+			try
+			{
+				File.WriteAllText(suspectsPath, FormatSuspects(suspects), new UTF8Encoding(false));
+			}
+			catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+			{
+				suspectsPath = null;
+				AnsiConsole.MarkupLine($"  [yellow]疑似广告清单写入失败：{ex.Message.EscapeMarkup()}[/]");
+			}
+		}
+
 		if (!settings.Silent)
 		{
 			AnsiConsole.MarkupLine($"  [green]{System.IO.Path.GetFileName(path).EscapeMarkup()}[/]：{book.Chapters.Count} 章，{book.ParagraphCount} 段"
@@ -172,8 +195,64 @@ sealed class FormatCommand : Command<FormatCommand.Settings>
 				AnsiConsole.MarkupLine($"  [yellow]{warning.EscapeMarkup()}[/]");
 			}
 			AnsiConsole.MarkupLine($"  原文件备份为 [green]{System.IO.Path.GetFileName(backupPath).EscapeMarkup()}[/]");
+			if (suspectsPath != null)
+			{
+				int total = suspects.Values.Sum();
+				AnsiConsole.MarkupLine($"  [yellow]疑似广告 {total} 行（{suspects.Count} 种），需要人工确认：{System.IO.Path.GetFileName(suspectsPath).EscapeMarkup()}[/]");
+			}
 		}
 		return 0;
+	}
+
+	/// <summary>
+	/// 收集疑似广告的行（按出现次数排序）。
+	/// </summary>
+	private static Dictionary<string, int> CollectSuspects(NovelBook book, NovelLexicon lexicon)
+	{
+		Dictionary<string, int> counts = new(StringComparer.Ordinal);
+		if (lexicon.SuspectRules.Count == 0)
+		{
+			return counts;
+		}
+		foreach (NovelChapter chapter in book.Chapters)
+		{
+			foreach (string paragraph in chapter.Paragraphs)
+			{
+				if (paragraph == NovelText.BlankMark || paragraph == NovelText.SeparatorMark)
+				{
+					continue;
+				}
+				if (lexicon.IsSuspect(paragraph))
+				{
+					counts[paragraph] = counts.GetValueOrDefault(paragraph) + 1;
+				}
+			}
+		}
+		return counts;
+	}
+
+	/// <summary>
+	/// 把疑似广告清单写成文本，按出现次数从多到少排列。
+	/// </summary>
+	private static string FormatSuspects(Dictionary<string, int> suspects)
+	{
+		StringBuilder text = new();
+		int total = suspects.Values.Sum();
+		text.Append("# 疑似广告（需要人工确认）：").Append(total).Append(" 行，")
+			.Append(suspects.Count).Append(" 种，按出现次数排序\n");
+		text.Append("# 这些行没有被改动，确认是广告就把它们加进 lexicon.json 的 ads\n");
+		int shown = 0;
+		foreach (var pair in suspects.OrderByDescending(pair => pair.Value).ThenBy(pair => pair.Key, StringComparer.Ordinal))
+		{
+			if (shown >= MaxSuspectLines)
+			{
+				text.Append("# ……还有 ").Append(suspects.Count - shown).Append(" 种，从 lexicon.json 的 suspects 里收紧规整\n");
+				break;
+			}
+			text.Append(pair.Value.ToString(CultureInfo.InvariantCulture).PadLeft(5)).Append("  ").Append(pair.Key).Append('\n');
+			shown++;
+		}
+		return text.ToString();
 	}
 
 	/// <summary>
@@ -200,11 +279,6 @@ sealed class FormatCommand : Command<FormatCommand.Settings>
 
 		foreach (NovelChapter chapter in book.Chapters)
 		{
-			if (IsEmptyImplicitChapter(chapter))
-			{
-				// 书最前面只有一条装饰性横线的「正文」页，没有意义，跳过。
-				continue;
-			}
 			if (!chapter.IsImplicit)
 			{
 				// 标题里带上完整的卷名（「卷一 第一章 XXX」），重新解析时还能拆回卷 + 章。
@@ -217,25 +291,6 @@ sealed class FormatCommand : Command<FormatCommand.Settings>
 			}
 		}
 		return text.ToString();
-	}
-
-	/// <summary>
-	/// 判断是否是只有分隔线/空行、没有正文的隐式章节。
-	/// </summary>
-	private static bool IsEmptyImplicitChapter(NovelChapter chapter)
-	{
-		if (!chapter.IsImplicit)
-		{
-			return false;
-		}
-		foreach (string paragraph in chapter.Paragraphs)
-		{
-			if (paragraph != NovelText.SeparatorMark && paragraph != NovelText.BlankMark)
-			{
-				return false;
-			}
-		}
-		return true;
 	}
 
 	/// <summary>

@@ -1,4 +1,4 @@
-﻿# 生成 auto-decrypt 的回归测试夹具。
+# 生成 auto-decrypt 的回归测试夹具。
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests/auto-decrypt/fixtures/generate.ps1
 #
@@ -14,7 +14,7 @@
 #   envelope/nested.pdf   宿主 + AES-256 信封，信封里装着一个加密 7z（级联解密用）
 #   volumes/              7z 分卷（标准命名，未加密 / 加密 + 加密文件名）
 #   renamed/              同一组加密分卷改名成 folder.001.txt / folder.002.txt
-#   tar/                  第一层无密码的 tar，里面装着加密的 7z 分卷（级联解）
+#   tar/                  第一层无密码的 tar，里面装着加密的 7z 分卷（级联解）；v7.tar 没有 ustar magic
 #   disguise/             伪装成 mp4 的容器：ZIP64 的 ZIP、各装一卷的两份 mp4、尾部拼接的 RAR
 
 $ErrorActionPreference = 'Stop'
@@ -224,6 +224,38 @@ function New-JpegHost {
 	return $header + $text
 }
 
+# 把 7-Zip 生成的 tar 改写成老式 V7 形态：magic（257..262）和 version（263..264）清 0，
+# 再按 V7 的约定重算头部校验和（148..156 这 8 字节按空格算，结果写成 6 位八进制）。
+# 真实的下载站资源里就有这种没有 ustar magic 的 tar，auto-decrypt 只能靠校验和认出来。
+function Write-V7Tar {
+	param([string]$SourcePath, [string]$OutPath)
+	[byte[]]$bytes = [IO.File]::ReadAllBytes($SourcePath)
+	[Text.Encoding]$ascii = [Text.Encoding]::ASCII
+	[int]$offset = 0
+	while ($offset + 512 -le $bytes.Length) {
+		[bool]$empty = $true
+		for ([int]$i = 0; $i -lt 512; $i++) {
+			if ($bytes[$offset + $i] -ne 0) { $empty = $false; break }
+		}
+		# 全 0 的块是 tar 的结尾标记，后面不用再改。
+		if ($empty) { break }
+		for ([int]$i = 257; $i -lt 265; $i++) { $bytes[$offset + $i] = 0 }
+		[int]$sum = 0
+		for ([int]$i = 0; $i -lt 512; $i++) {
+			$sum += $(if ($i -ge 148 -and $i -lt 156) { 32 } else { $bytes[$offset + $i] })
+		}
+		[string]$checksumText = [Convert]::ToString($sum, 8).PadLeft(6, '0')
+		[byte[]]$checksum = $ascii.GetBytes($checksumText + [char]0 + ' ')
+		[Array]::Copy($checksum, 0, $bytes, $offset + 148, 8)
+		# 按 size 字段跳过数据块，下一个头才在正确的位置上。
+		[string]$sizeText = $ascii.GetString($bytes, $offset + 124, 12).Trim([char]0, ' ')
+		[int]$size = 0
+		if ($sizeText.Length -gt 0) { $size = [Convert]::ToInt32($sizeText, 8) }
+		$offset += 512 + [int]([Math]::Ceiling($size / 512.0) * 512)
+	}
+	[IO.File]::WriteAllBytes($OutPath, $bytes)
+}
+
 try {
 	# ── 素材 ────────────────────────────────────────────────────────────────
 	[string]$src = Join-Path $work 'src'
@@ -324,6 +356,17 @@ try {
 			'secret.7z.001', 'secret.7z.002') + $stamp)
 	}
 	finally { Pop-Location }
+
+	# 老式 V7 tar（没有 ustar magic）：7-Zip 只会写 ustar，这里再把 magic 抹掉、重算校验和，
+	# 让 auto-decrypt 只能靠校验和认出它——真实的下载站资源里这种 tar 很常见。
+	[string]$v7Source = Join-Path $work 'v7'
+	Write-Text (Join-Path $v7Source 'title/readme.txt') 'old style tar payload'
+	Push-Location $v7Source
+	try {
+		Invoke-SevenZip -Arguments (@('a', '-ttar', (Join-Path $work 'v7.tar'), 'title') + $stamp)
+	}
+	finally { Pop-Location }
+	Write-V7Tar -SourcePath (Join-Path $work 'v7.tar') -OutPath (Join-Path $tarDir 'v7.tar')
 
 	# ── 伪装成 mp4 的容器 ──────────────────────────────────────────────────
 	[string]$disguise = Join-Path $here 'disguise'
