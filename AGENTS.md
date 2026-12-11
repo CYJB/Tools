@@ -126,8 +126,10 @@ dotnet test tests/lrc/Lrc.Tests.csproj "-p:BaseOutputPath=$out"
 想一劳永逸地把工作区改回中完整性，需要**管理员**终端（普通 token 里 Administrators 是 deny-only，也没有 `SeRelabelPrivilege`）：
 
 ```powershell
-icacls "<工作区根目录>" /setintegritylevel (OI)(CI)Medium /T
+icacls "<工作区根目录>" /setintegritylevel "(OI)(CI)Medium" /T
 ```
+
+`(OI)(CI)Medium` 这个参数**必须加引号**：PowerShell 会把没加引号的 `(OI)` 当成子表达式去解析，直接报 `无法将"OI"项识别为 cmdlet`（用反引号转义成 `` `(OI`)(CI)Medium `` 也行，但引号更好读）。
 
 但下次会话沙箱对这个目录做 `workspace-write` 授权时，会检查标签是不是它要的那个 Low ACE，不是就**再打回 Low**，所以这只对「不跑沙箱的时段」有效——下一节那些发布 exe 的现象也是同一个标签，会一起好转、一起复发。
 
