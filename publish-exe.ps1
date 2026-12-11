@@ -39,7 +39,7 @@
 .\publish-exe.ps1 -SkipPublish
 
 .EXAMPLE
-.\publish-exe.ps1 -Name calibre-backup -OutDir D:\tools
+.\publish-exe.ps1 -Name calibre-backup -OutDir .\tools
 
 .EXAMPLE
 .\publish-exe.ps1 -NoCopyBack

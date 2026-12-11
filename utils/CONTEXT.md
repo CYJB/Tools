@@ -89,8 +89,8 @@
 | 文件 | 说明 |
 |:----:|------|
 | `zip-envelope.cs` | ZIP 结构解析（EOCD / 中央目录 / 绝对·相对·混合偏移，以及 ZIP64 的「记录 + 定位器」）、WinZip AES 与 ZipCrypto 解密、分卷拼接流（`ZipProbe` / `ZipExtractor` / `CtrDecryptStream` / `ConcatenatedStream`） |
-| `units.cs` | 分卷分组（序号段可夹别的字符、级联时允许跨目录成组）、容器签名探测（`UnitScanner` / `ArchiveProber`；7z / RAR / ZIP 看文件头，tar 的 magic 在第 257 字节处） |
-| `decryptors.cs` | 各种解密手段与注册表（`IDecryptor` / `ZipEnvelopeDecryptor` / `SplitZipDecryptor` / `SevenZipDecryptor` / `RarDecryptor` / `TarDecryptor`） |
+| `units.cs` | 分卷分组（序号段可夹别的字符、级联时允许跨目录成组）、容器签名探测（`UnitScanner` / `ArchiveProber`；7z / RAR / ZIP 看文件头，tar 的 magic 在第 257 字节处，zstd / LZ4 看帧头并先跳过跳过帧） |
+| `decryptors.cs` | 各种解密手段与注册表（`IDecryptor` / `ZipEnvelopeDecryptor` / `SplitZipDecryptor` / `SevenZipDecryptor` / `RarDecryptor`，以及本身不加密的外壳 `UnencryptedShellDecryptor`：`TarDecryptor` / `ZstdDecryptor` / `Lz4Decryptor`） |
 | `passwords.cs` | 密码候选与历史（`PasswordBook`：最近成功用过的在前，带使用次数，超上限按 LRU 淘汰）、配置模型（`AutoDecryptConfig` / `PasswordUsage` 及其 JSON 转换器，兼容老配置的纯字符串数组） |
 
 新增一种加密方式：实现 `IDecryptor` 并加进 `Decryptors.All`，扫描、密码猜测、报告都不用改。

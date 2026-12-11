@@ -15,6 +15,7 @@
 #   volumes/              7z 分卷（标准命名，未加密 / 加密 + 加密文件名）
 #   renamed/              同一组加密分卷改名成 folder.001.txt / folder.002.txt
 #   tar/                  第一层无密码的 tar，里面装着加密的 7z 分卷（级联解）；v7.tar 没有 ustar magic
+#   compressed/           纯压缩外壳：zstd（里层是名字误导的加密 7z）、lz4（里层是 tar，tar 里是加密分卷）
 #   disguise/             伪装成 mp4 的容器：ZIP64 的 ZIP、各装一卷的两份 mp4、尾部拼接的 RAR
 
 $ErrorActionPreference = 'Stop'
@@ -367,6 +368,32 @@ try {
 	}
 	finally { Pop-Location }
 	Write-V7Tar -SourcePath (Join-Path $work 'v7.tar') -OutPath (Join-Path $tarDir 'v7.tar')
+
+	# ── zstd / lz4 外壳：纯压缩，没有加密字段，里层才是真容器 ────────────────
+	# 真实资源里两种都常见：`001.jpg.zst`（摊开其实是加密 7z，名字故意误导，而 zstd 帧里根本不存原始
+	# 文件名）、`夕三31.tar.lz4`（tar 外面再 lz4 一遍）。7-Zip 官方 24.01+ 能解 zstd，LZ4 要 mcmilk 的
+	# 7-Zip ZS 或 NanaZip；不支持时跳过这一段（已提交的夹具不受影响）。
+	# 注意：7-Zip ZS 22.01 给 zstd / lz4 传 -mtm=off 这类时间戳开关会报「参数错误」，这两种格式本身
+	# 也不存时间戳，所以这里不传 $stamp。
+	[string]$compressedDir = Join-Path $here 'compressed'
+	if (Test-Path $compressedDir) { Remove-Item $compressedDir -Recurse -Force }
+	New-Dir $compressedDir
+	foreach ($item in @(
+		@{ Format = 'zstd'; Folder = $work; Member = 'payload.7z'; Out = '001.jpg.zst' },
+		@{ Format = 'lz4'; Folder = $tarDir; Member = 'volumes.tar'; Out = 'volumes.tar.lz4' }
+	)) {
+		try {
+			Push-Location $item.Folder
+			try {
+				Invoke-SevenZip -Arguments (@('a', "-t$($item.Format)", (Join-Path $compressedDir $item.Out),
+					$item.Member))
+			}
+			finally { Pop-Location }
+		}
+		catch {
+			Write-Host "这个 7z 不支持 $($item.Format) 压缩，跳过 compressed/$($item.Out)（已提交的夹具不受影响）"
+		}
+	}
 
 	# ── 伪装成 mp4 的容器 ──────────────────────────────────────────────────
 	[string]$disguise = Join-Path $here 'disguise'

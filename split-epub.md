@@ -6,7 +6,7 @@
 `toc.ncx` 的写法都一样。
 
 ```powershell
-dotnet run split-epub.cs -- "[西尾维新]戏言系列.epub" -o "D:\Downloads\EPUB"
+dotnet run split-epub.cs -- "book.epub" -o ".\EPUB"
 ```
 
 输出文件名沿用 pack-epub 的规则：`[作者] 卷名.epub`（作者取 epub 的 `dc:creator`，可以用 `--author` 覆盖）。
@@ -110,20 +110,20 @@ images/img001.jpeg …     # 正文插图
 
 ```powershell
 # 拆到原 epub 所在目录
-dotnet run split-epub.cs -- "戏言系列.epub"
+dotnet run split-epub.cs -- "book.epub"
 
 # 拆到指定目录，并覆盖作者
-dotnet run split-epub.cs -- "戏言系列.epub" -o "D:\Downloads\EPUB" --author "西尾维新"
+dotnet run split-epub.cs -- "book.epub" -o ".\EPUB" --author "Author"
 
 # 单个 epub 重新打包（整理结构、重写首页和目录）
-dotnet run split-epub.cs -- "某本书.epub" -o out
+dotnet run split-epub.cs -- "book.epub" -o out
 ```
 
 输出会逐本打印章节数、图片数，缺图时会提示：
 
 ```
-正在拆分 D:\Downloads\EPUB\[西尾维新]戏言系列.epub：11 本
-  已生成 ...\[西尾维新] 戏言系列 1 斩首循环—蓝色学者与戏言跟班.epub（13 章，27 图）
+正在拆分 .\EPUB\book.epub：11 本
+  已生成 ...\[Author] Series 1 book.epub（13 章，27 图）
 ```
 
 ## 相关模块

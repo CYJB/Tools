@@ -21,7 +21,10 @@ ZIP 的 AES 信封由 7-Zip 的 `-tzip -mem=AESxxx` 生成，是独立实现，�
 尾部垃圾，这样几 KB 就能覆盖真实文件里那些「中央目录不在 `EOCD - cdSize` 上」的坑。
 `tar/volumes.tar` 就是 `7z a -ttar` 把 `volumes/secret.7z.00N` 打进去，对应「tar 外壳 + 加密分卷」的资源；
 `tar/v7.tar` 是把 `7z a -ttar` 的结果**抹掉 magic、按 V7 规则重算校验和**之后的样子——老式工具打出来的包
-257 字节处全是 0，探测只能靠校验和。
+257 字节处全是 0，探测只能靠校验和。`compressed/` 下是纯压缩外壳：`001.jpg.zst` 由 `7z a -tzstd` 把加密 7z
+压成（名字故意叫 jpg，对应真实资源里那种误导），`volumes.tar.lz4` 由 `7z a -tlz4` 压 `tar/volumes.tar`。
+这两段需要带 zstd / LZ4 编码的 7z（官方从 24.01 起有 zstd，LZ4 要 7-Zip ZS / NanaZip），没有就跳过；
+另外 7-Zip ZS 22.01 给这两种格式传 `-mtm=off` 会报「参数错误」，所以生成时没带 $stamp。
 
 | 夹具 | 覆盖点 |
 |:----:|--------|
@@ -38,6 +41,8 @@ ZIP 的 AES 信封由 7-Zip 的 `-tzip -mem=AESxxx` 生成，是独立实现，�
 | `disguise/mp4-rar.mp4` | 伪装 mp4 + 尾部拼接的 RAR（签名后面还有垃圾） |
 | `tar/volumes.tar` | 第一层无密码的 tar，里面是加密的 7z 分卷（`553.tar` 那种资源的形态） |
 | `tar/v7.tar` | 老式 V7 tar（257 字节处没有 ustar magic，只能靠头部校验和认） |
+| `compressed/001.jpg.zst` | zstd 外壳，摊开是名字骗人的加密 7z（`001.jpg` 其实是 7z） |
+| `compressed/volumes.tar.lz4` | LZ4 外壳，摊开是 tar、tar 里是加密的 7z 分卷（级联三层） |
 | `zipcrypto/zipcrypto.zip` | 传统 ZipCrypto：一个 STORED、一个 DEFLATE 成员 |
 | `splitzip/outer.zip` | ZipCrypto 外壳里装着「被切成两段的 zip」（外壳 + ZIP 分卷两级套） |
 
@@ -82,6 +87,20 @@ tar 没有加密字段，`TarDecryptor` 把 `CanBeEncrypted` 关掉，只解一�
 把「真的自解压 exe（`MZ` 头）」挡回去；`ExtractsVolumesWithExeDisguisedFirstPart` 走完整链路。
 这种名字 7z 不认（它会先按 PE 去认，报「不是 PE 包」），`IsCanonicalVolume` 只认 `.7z.001` 且各卷同目录，
 所以它们要拼成临时 `.7z` 才能解——测试里顺带断言临时文件清干净了。
+
+**zstd / LZ4 的帧头前面可能夹着「跳过帧」。** `lz4` 命令行工具会在真帧前补一个跳过帧记原始大小
+（真实资源的 `夕三31.tar.lz4` 头 12 字节是 `50 2A 4D 18 04 00 00 00 3A F9 00 00`，真帧从偏移 12 开始），
+zstd 也允许（放嵌入字典）；只看头 4 字节会认不出来，级联就停在压缩这一层。`SkipSkippableFrames`
+按 `0x184D2A50`~`0x184D2A5F` + 4 字节长度跳过它们（头部读 64 KB、最多跳 8 个），
+`ProbesCompressedShells` 钉类型与解密器选择，`DoesNotTakePlainFilesForCompressedShells` 钉误判。
+帧里不存原始文件名，摊开后的名字来自外壳文件名，所以 `001.jpg.zst` 摊出来叫 `001.jpg`、实际是 7z：
+`CascadesThroughZstdIntoLyingNamedSevenZip` 走完整链路。
+
+**同名外壳目录要顶替，不能硬搬。** 外壳目录跟压缩包里的顶层文件夹同名时
+（`A.tar` → `A.7z` → `A/`，真实资源里的 `001.jpg.zst` → `001.jpg` → `001/`），`MoveContents` 会撞上
+目标路径直接放弃，于是留下 `A/A/A/`；`CollapseSameNamedSubdirectory` 把同名的那层子目录挪出来顶替自己
+（路径不变）。报告里的内层输出位置也要跟着改：`MapPath` 先按「整条路径正好等于被移动目录」替换、
+再按前缀替换，否则父目录的前缀规则会先把它改成 `A/A`；`CollapsesSameNamedWrapperDirectory` 钉这两条。
 
 **删中间产物是按「这一层解成功就删它自己的输入」实现的，而且是默认行为。** 深度 > 0 的单位一成功
 就删掉 `unit.Files`（它就是这一层的容器；各层单位对文件是划分关系，不会误删别人还要用的），

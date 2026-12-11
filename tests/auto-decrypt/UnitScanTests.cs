@@ -176,6 +176,11 @@ public sealed class UnitScanTests
 	[InlineData("book.7z.002", "book")]
 	[InlineData("a.b.c.zip", "a.b.c")]
 	[InlineData("231867.7z.00\u5c711", "231867")]
+	[InlineData("book.7z.zst", "book")]
+	[InlineData("001.jpg.zst", "001.jpg")]
+	[InlineData("volumes.tar.lz4", "volumes")]
+	[InlineData("volumes.tar.zst", "volumes")]
+	[InlineData("volumes.tar.gz", "volumes")]
 	public void DerivesBaseName(string fileName, string expected)
 	{
 		Assert.Equal(expected, UnitScanner.BaseNameOf(fileName));
@@ -232,6 +237,47 @@ public sealed class UnitScanTests
 		ArchiveProbe probe = ArchiveProber.Probe(Single(path));
 		Assert.Equal(ContainerKind.Tar, probe.Kind);
 		Assert.IsType<TarDecryptor>(Decryptors.Select(probe));
+	}
+
+	/// <summary>
+	/// zstd / LZ4 只是纯压缩外壳（本身没有加密字段）：要认成对应的容器类型，交给「不试密码、直接摊开」
+	/// 的解密器；级联时 <c>ProbablyContainer</c> 也要认得出它们，否则摊不开里层的容器。
+	/// </summary>
+	[Fact]
+	public void ProbesCompressedShells()
+	{
+		string zstdPath = TestPaths.Fixture("compressed/001.jpg.zst");
+		ArchiveProbe zstd = ArchiveProber.Probe(Single(zstdPath));
+		Assert.Equal(ContainerKind.Zstd, zstd.Kind);
+		Assert.Equal(0, zstd.SignatureOffset);
+		Assert.True(ArchiveProber.HasCompressedSignature(zstdPath));
+		Assert.IsType<ZstdDecryptor>(Decryptors.Select(zstd));
+
+		string lz4Path = TestPaths.Fixture("compressed/volumes.tar.lz4");
+		ArchiveProbe lz4 = ArchiveProber.Probe(Single(lz4Path));
+		Assert.Equal(ContainerKind.Lz4, lz4.Kind);
+		Assert.Equal(0, lz4.SignatureOffset);
+		Assert.True(ArchiveProber.HasCompressedSignature(lz4Path));
+		Assert.IsType<Lz4Decryptor>(Decryptors.Select(lz4));
+	}
+
+	/// <summary>普通文件不能被当成压缩外壳（magic 只有 4 字节，误判的话什么都会被摊开）。</summary>
+	[Fact]
+	public void DoesNotTakePlainFilesForCompressedShells()
+	{
+		string workspace = TestPaths.NewWorkspace("scan-not-compressed");
+		try
+		{
+			string text = Path.Combine(workspace, "note.txt");
+			File.WriteAllText(text, "hello, this is not a compressed stream");
+			Assert.False(ArchiveProber.HasCompressedSignature(text));
+			Assert.Equal(ContainerKind.Unknown, ArchiveProber.Probe(Single(text)).Kind);
+			Assert.True(ArchiveProber.HasCompressedSignature(TestPaths.Fixture("compressed/001.jpg.zst")));
+		}
+		finally
+		{
+			TestPaths.Cleanup(workspace);
+		}
 	}
 
 	/// <summary>全 0 的文件、普通文本都不能被当成 tar。</summary>

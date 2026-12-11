@@ -89,9 +89,9 @@ Calibre 的数据模型是「一条记录 → 每个格式恰好一个文件」�
 ### export / apply
 
 ```powershell
-dotnet run audiobook.cs -- export book.m4b     # 生成 book.txt
-# ...用任意文本编辑器改 book.txt...
-dotnet run audiobook.cs -- apply book.m4b      # 写回，原文件留 book.m4b.backup
+dotnet run audiobook.cs -- export 某本书.m4b     # 生成 某本书.txt
+# ...用任意文本编辑器改 某本书.txt...
+dotnet run audiobook.cs -- apply 某本书.m4b      # 写回，原文件留 某本书.m4b.backup
 ```
 
 `apply` 是**无损**的：音频流用 `-c copy` 直接搬运，逐位不变（可以提取 AAC 裸流比对 MD5 验证）。只有元数据和章节被重写。
@@ -111,16 +111,16 @@ dotnet run audiobook.cs -- apply book.m4b      # 写回，原文件留 book.m4b.
 # 有声书信息与章节列表
 # 编辑后用 audiobook apply 写回 m4b。以 # 开头的是注释，空行会被忽略。
 
-title = 三体
-artist = 刘慈欣
-album = 地球往事三部曲
+title = Title
+artist = Author
+album = Series
 genre = 有声书
 date = 2023
 
 # 共 3 章，总时长 01:23:45.678
-[00:00:00] 第一章 疯狂年代
-[00:18:42.500] 第二章 沉默的两年
-[01:03:10] 第三章 红岸
+[00:00:00] 第一章
+[00:18:42.500] 第二章
+[01:03:10] 第三章
 ```
 
 **元数据**写成「`键 = 值`」，可用的键：`title` `artist` `album` `album_artist` `genre` `date` `comment` `description` `composer` `copyright` `publisher` `synopsis`。写别的键会报错（避免 `titel` 这种拼写错误被静默丢掉）。
@@ -148,41 +148,41 @@ ffmpeg 自己的 ffmetadata 格式（`[CHAPTER]` / `TIMEBASE` / `START` / `END`�
 1. 合并一本书
 
 ```powershell
-dotnet run audiobook.cs -- merge 三体
+dotnet run audiobook.cs -- merge book
 ```
 
 ```
-三体/
+book/
 ├── cover.jpg
 ├── 01.mp3
 ├── 02.mp3
 └── 03.mp3
 ```
 
-生成 `三体.m4b`（和 `三体/` 同级），3 个章节，`cover.jpg` 作为封面，书名取目录名。
+生成 `book.m4b`（和 `book/` 同级），3 个章节，`cover.jpg` 作为封面，书名取目录名。
 
 2. 批量合并一个书架
 
 ```powershell
-dotnet run audiobook.cs -- merge D:\有声书 -a 刘慈欣 --genre 科幻
+dotnet run audiobook.cs -- merge .\有声书 -a Author --genre 科幻
 ```
 
 ```
 有声书/
-├── 三体/
+├── book/
 │   ├── 01.mp3
 │   └── 02.mp3
-└── 球状闪电/
+└── otherBook/
     ├── 01.mp3
     └── 02.mp3
 ```
 
-生成 `有声书/三体.m4b` 和 `有声书/球状闪电.m4b`，并行处理。输出文件放在子目录**外面**，所以重复运行不会把上次的结果再合并进去。
+生成 `有声书/book.m4b` 和 `有声书/otherBook.m4b`，并行处理。输出文件放在子目录**外面**，所以重复运行不会把上次的结果再合并进去。
 
 3. 章节名用 mp3 里的标签而不是文件名
 
 ```powershell
-dotnet run audiobook.cs -- merge 三体 --chapter-title tag
+dotnet run audiobook.cs -- merge book --chapter-title tag
 ```
 
 4. 已经是 m4a/AAC 的源文件走无损合并
@@ -192,16 +192,16 @@ dotnet run audiobook.cs -- merge 三体 --chapter-title tag
 5. 修正章节
 
 ```powershell
-dotnet run audiobook.cs -- info 三体.m4b      # 先看看现在是什么样
-dotnet run audiobook.cs -- export 三体.m4b    # 生成 三体.txt
-notepad 三体.txt                              # 改
-dotnet run audiobook.cs -- apply 三体.m4b     # 写回，原文件留 三体.m4b.backup
+dotnet run audiobook.cs -- info book.m4b      # 先看看现在是什么样
+dotnet run audiobook.cs -- export book.m4b    # 生成 book.txt
+notepad book.txt                              # 改
+dotnet run audiobook.cs -- apply book.m4b     # 写回，原文件留 book.m4b.backup
 ```
 
 6. 歌词一起进容器
 
 ```
-三体/
+book/
 ├── 01.mp3
 ├── 01.lrc
 ├── 02.mp3
@@ -209,7 +209,7 @@ dotnet run audiobook.cs -- apply 三体.m4b     # 写回，原文件留 三体.m
 ```
 
 ```powershell
-dotnet run audiobook.cs -- merge 三体
+dotnet run audiobook.cs -- merge book
 ```
 
 每个 `01.lrc` 的歌词按所属章节的起点平移后合成一条，写进 m4b 的 `mov_text` 字幕轨和 `©lyr` 元数据（歌词太长、命令行放不下时只写字幕轨，见[上文](#歌词同名-lrc)），播放器里能跟着音频显示。

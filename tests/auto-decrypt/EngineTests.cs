@@ -693,6 +693,106 @@ public sealed class EngineTests
 		}
 	}
 
+	/// <summary>
+	/// zstd 外壳：<c>001.jpg.zst</c> 里其实是一个加密 7z（名字故意写成 jpg，而 zstd 帧里不存原始文件名）。
+	/// 压缩过的数据里扫不到里层的签名，所以只能靠 zstd 帧头认出来、摊开之后重新探测，再把密码交给里层 7z。
+	/// </summary>
+	[SevenZFact]
+	public async Task CascadesThroughZstdIntoLyingNamedSevenZip()
+	{
+		string workspace = TestPaths.NewWorkspace("engine-zstd");
+		try
+		{
+			string source = TestPaths.CopyFixture(workspace, "compressed/001.jpg.zst");
+			PasswordBook book = new();
+			AutoDecryptReport report = await RunAsync(workspace, book, [SevenZipPassword], depth: 2);
+
+			Assert.Equal(2, report.Succeeded);
+			Assert.Equal(0, report.Failed);
+			Assert.Equal(1, report.Remembered);
+			// 第一层是纯压缩，不需要密码、也不该把候选密码记在它头上。
+			Assert.Equal("zstd", report.Rows[0].Mechanism);
+			Assert.Equal("（无需密码）", report.Rows[0].Password);
+			Assert.Equal(SevenZipPassword, report.Rows[1].Password);
+			Assert.Equal(SevenZipPassword, book.History[0].Password);
+			// 里层文件摊出来叫 001.jpg，实际是 7z：探测只看签名。
+			Assert.Equal("nested inner payload",
+				File.ReadAllText(Path.Combine(workspace, "_out", "001.jpg", "inner.txt")));
+			// 摊出来的 7z 是中间产物，解完就删；源文件不动。
+			Assert.Equal(1, report.Cleaned);
+			Assert.True(File.Exists(source));
+		}
+		finally
+		{
+			TestPaths.Cleanup(workspace);
+		}
+	}
+
+	/// <summary>
+	/// LZ4 外壳：<c>volumes.tar.lz4</c> 摊开是 tar、tar 里是加密的 7z 分卷。真实资源里
+	/// <c>夕三31.zst</c> 就是「zst → tar → tar.lz4 → tar」这种套法，每一层都不能漏。
+	/// </summary>
+	[SevenZFact]
+	public async Task CascadesThroughLz4IntoTarIntoEncryptedVolumes()
+	{
+		string workspace = TestPaths.NewWorkspace("engine-lz4");
+		try
+		{
+			TestPaths.CopyFixture(workspace, "compressed/volumes.tar.lz4");
+			AutoDecryptReport report = await RunAsync(workspace, new PasswordBook(), [SevenZipPassword]);
+
+			Assert.Equal(3, report.Succeeded);
+			Assert.Equal(0, report.Failed);
+			Assert.Contains(report.Rows, row => row.Mechanism == "lz4");
+			Assert.Contains(report.Rows, row => row.Mechanism == "tar");
+			Assert.Equal("volume payload one",
+				File.ReadAllText(Path.Combine(workspace, "_out", "volumes", "readme.txt")));
+			// lz4 是源文件；摊出来的 tar 和两卷 7z 都是中间产物，解出叶子之后全删掉。
+			Assert.Equal(3, report.Cleaned);
+		}
+		finally
+		{
+			TestPaths.Cleanup(workspace);
+		}
+	}
+
+	/// <summary>
+	/// 套娃里「外壳目录」和「压缩包里的顶层文件夹」同名时（<c>A.tar</c> → <c>A.7z</c> → <c>A/</c>，
+	/// 真实资源里的 <c>001.jpg.zst</c> → <c>001.jpg</c> → <c>001/</c> 就是这个形态），
+	/// 搬内容会撞上目标路径，要把同名的那层目录顶替掉，而不是留下 <c>A/A/A/</c>。
+	/// </summary>
+	[SevenZFact]
+	public async Task CollapsesSameNamedWrapperDirectory()
+	{
+		string workspace = TestPaths.NewWorkspace("engine-flatten-same-name");
+		try
+		{
+			string build = Path.Combine(workspace, "build");
+			Directory.CreateDirectory(Path.Combine(build, "A"));
+			File.WriteAllText(Path.Combine(build, "A", "x.txt"), "same named payload");
+			(int exitCode, string output) = TestPaths.Run(TestPaths.SevenZPath!,
+				["a", "-t7z", "-mx=0", "A.7z", "A", "-mtm=off", "-mtc=off", "-mta=off"], build);
+			Assert.True(exitCode == 0, output);
+			(exitCode, output) = TestPaths.Run(TestPaths.SevenZPath!,
+				["a", "-ttar", "A.tar", "A.7z", "-mtm=off", "-mtc=off", "-mta=off"], build);
+			Assert.True(exitCode == 0, output);
+			File.Copy(Path.Combine(build, "A.tar"), Path.Combine(workspace, "A.tar"));
+
+			AutoDecryptReport report = await RunAsync(workspace, new PasswordBook(), []);
+
+			Assert.Equal(2, report.Succeeded);
+			string lifted = Path.Combine(workspace, "_out", "A");
+			Assert.Equal("same named payload", File.ReadAllText(Path.Combine(lifted, "x.txt")));
+			Assert.False(Directory.Exists(Path.Combine(lifted, "A")), "同名的那层中间目录应该被压掉");
+			// 两层都指到压平后的目录：内层报告的位置也要跟着提上来，不能写成 A/A。
+			Assert.All(report.Rows, row => Assert.Equal(lifted, row.Output));
+		}
+		finally
+		{
+			TestPaths.Cleanup(workspace);
+		}
+	}
+
 	/// <summary>跑一次引擎，depth 为 0 时用默认值。</summary>
 	private static Task<AutoDecryptReport> RunAsync(string workspace, PasswordBook book,
 		IReadOnlyList<string> passwords, int depth = 0)

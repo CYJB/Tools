@@ -189,7 +189,7 @@ dotnet run pack-epub.cs -- "[作者] 标题" --silent
 4. 给单个 txt 指定输出路径（调试时很方便）
 
 ```powershell
-dotnet run pack-epub.cs -- "小说.txt" --silent --output "D:\out\小说.epub"
+dotnet run pack-epub.cs -- "小说.txt" --silent --output ".\out\小说.epub"
 ```
 
 ## 发布为 exe

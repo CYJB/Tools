@@ -68,6 +68,8 @@ public static class Decryptors
 		new SevenZipDecryptor(),
 		new RarDecryptor(),
 		new TarDecryptor(),
+		new ZstdDecryptor(),
+		new Lz4Decryptor(),
 	];
 
 	/// <summary>按探测结果挑一个。</summary>
@@ -418,21 +420,11 @@ public sealed class RarDecryptor : SevenZBasedDecryptor
 }
 
 /// <summary>
-/// tar：本身没有加密，只是把里面的文件原样摊出来。
+/// 本身没有加密字段的外壳（tar、zstd、LZ4）：不用试密码，也不用拼接，直接把原文件交给 7z 摊开，
+/// 里层的容器由引擎的级联接着解。
 /// </summary>
-/// <remarks>
-/// 这类资源的第一层是个 tar（站点用它打包「分卷」，下载器见到 tar 就不会按扩展名自动拼卷），
-/// 真正的密码在里层，通常是 <c>553.7z.001</c> / <c>553.7z.002</c> 这样的 7z 分卷。解开 tar 之后，
-/// 里层的容器由引擎的级联接着解，所以认得出 tar 就等于支持「第一层无密码、第二层有密码」这种套法。
-/// </remarks>
-public sealed class TarDecryptor : SevenZBasedDecryptor
+public abstract class UnencryptedShellDecryptor : SevenZBasedDecryptor
 {
-	/// <inheritdoc/>
-	public override string Name(ArchiveProbe probe) => "tar";
-
-	/// <inheritdoc/>
-	public override bool Match(ArchiveProbe probe) => probe.Kind == ContainerKind.Tar;
-
 	/// <inheritdoc/>
 	protected override bool CanBeEncrypted => false;
 
@@ -442,6 +434,57 @@ public sealed class TarDecryptor : SevenZBasedDecryptor
 	{
 		return Task.FromResult(probe.FirstFile);
 	}
+}
+
+/// <summary>
+/// tar：本身没有加密，只是把里面的文件原样摊出来。
+/// </summary>
+/// <remarks>
+/// 这类资源的第一层是个 tar（站点用它打包「分卷」，下载器见到 tar 就不会按扩展名自动拼卷），
+/// 真正的密码在里层，通常是 <c>553.7z.001</c> / <c>553.7z.002</c> 这样的 7z 分卷。解开 tar 之后，
+/// 里层的容器由引擎的级联接着解，所以认得出 tar 就等于支持「第一层无密码、第二层有密码」这种套法。
+/// </remarks>
+public sealed class TarDecryptor : UnencryptedShellDecryptor
+{
+	/// <inheritdoc/>
+	public override string Name(ArchiveProbe probe) => "tar";
+
+	/// <inheritdoc/>
+	public override bool Match(ArchiveProbe probe) => probe.Kind == ContainerKind.Tar;
+}
+
+/// <summary>
+/// zstd 压缩流（<c>.zst</c>）：只是外壳，本身没有加密字段。
+/// </summary>
+/// <remarks>
+/// 下载站会把整个 7z 或 tar 再 zstd 一遍发出来，名字还故意写成 <c>001.jpg.zst</c>。这种文件有两个坑：
+/// 一是按扩展名看不出里面是什么（zstd 帧里根本不存原始文件名），二是压缩过的数据里扫不到里层的容器签名，
+/// 所以必须靠 zstd 帧头认出来、交给 7z 摊开再按签名重新探测。7z 摊开时用外壳文件名去掉 <c>.zst</c>
+/// 当内层名字，里层因此可能叫 <c>001.jpg</c> 实际上是 7z —— 探测只看签名，不看扩展名。
+/// </remarks>
+public sealed class ZstdDecryptor : UnencryptedShellDecryptor
+{
+	/// <inheritdoc/>
+	public override string Name(ArchiveProbe probe) => "zstd";
+
+	/// <inheritdoc/>
+	public override bool Match(ArchiveProbe probe) => probe.Kind == ContainerKind.Zstd;
+}
+
+/// <summary>
+/// LZ4 压缩流（<c>.lz4</c>、<c>.tar.lz4</c>）：只是外壳，本身没有加密字段。
+/// </summary>
+/// <remarks>
+/// 和 zstd 一样是纯压缩，区别在解码得靠带 LZ4 的 7z（官方 7-Zip 只加了 zstd，LZ4 要 mcmilk 的
+/// 7-Zip ZS 或 NanaZip）；里层通常是 tar 或 7z，按级联继续解。
+/// </remarks>
+public sealed class Lz4Decryptor : UnencryptedShellDecryptor
+{
+	/// <inheritdoc/>
+	public override string Name(ArchiveProbe probe) => "lz4";
+
+	/// <inheritdoc/>
+	public override bool Match(ArchiveProbe probe) => probe.Kind == ContainerKind.Lz4;
 }
 
 /// <summary>

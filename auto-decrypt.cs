@@ -5,8 +5,8 @@
  *
  * 用法：
  *   auto-decrypt <目录> [密码...]
- *   auto-decrypt D:\downloads                 # 只用历史密码猜
- *   auto-decrypt D:\downloads pwd1 pwd2       # 先试 pwd1、pwd2，再试历史密码
+ *   auto-decrypt .\downloads                  # 只用历史密码猜
+ *   auto-decrypt .\downloads pwd1 pwd2        # 先试 pwd1、pwd2，再试历史密码
  */
 // 只 include 直接依赖的模块，它们各自会 include 自己的依赖。
 #:include utils/auto-decrypt.cs

@@ -51,7 +51,7 @@
 只要还记得网盘的备份目录，就可以在一台没有书库、也没有任何本地配置的机器上重建整个书库：
 
 ```powershell
-calibre-backup restore D:\Calibre -d /书库备份
+calibre-backup restore .\Calibre -d /书库备份
 ```
 
 - `path`：恢复到的本地目录，默认为当前目录；
@@ -72,7 +72,7 @@ calibre-backup restore D:\Calibre -d /书库备份
 历史记录（`{分组名} {yyyy-MM-dd} {哈希前8位}`）和当前备份放在同一个目录里，时间久了会占不少空间。想把它们一次性删掉、又不动当前的备份：
 
 ```powershell
-calibre-backup clear-history D:\Calibre
+calibre-backup clear-history .\Calibre
 ```
 
 - `path`：书库目录，默认为当前目录；备份路径直接用它 `.backup-config.json` 里记录的值，不用再指定；
@@ -94,7 +94,7 @@ calibre-backup clear-history D:\Calibre
 在带「低完整性」标签的目录（例如本工作区）里 `dotnet publish` 出来的 exe 会继承该标签，Windows 会按低完整性启动这个进程，于是它写不了普通（中等完整性）文件，授权时就会报：
 
 ```
-Error: Access to the path 'D:\Workspace_Tools\utils\baidu-pan\access-token.config.json' is denied.
+Error: Access to the path '<仓库根目录>\utils\baidu-pan\access-token.config.json' is denied.
 ```
 
 用工作区根目录的 `publish-exe.cmd`（内部转 `publish-exe.ps1`）发布最省事：它默认输出到 `$env:USERPROFILE\bin`，发布完逐个用 `icacls` 检查 exe 的完整性级别，级别不对就打印需要手动执行的命令。
@@ -102,7 +102,7 @@ Error: Access to the path 'D:\Workspace_Tools\utils\baidu-pan\access-token.confi
 ```powershell
 .\publish-exe.cmd                 # 发布所有 .cs 到 %USERPROFILE%\bin
 .\publish-exe.cmd -SkipPublish    # 只检查已有 exe
-.\publish-exe.cmd -Name calibre-backup -OutDir D:\tools
+.\publish-exe.cmd -Name calibre-backup -OutDir "<输出目录>"
 ```
 
 直接 `.\publish-exe.ps1` 可能报「未对文件进行数字签名」——本机对未签名脚本的限制比执行策略更严（`Get-ExecutionPolicy` 显示 RemoteSigned 也会被拒，`-ExecutionPolicy Unrestricted` 同样不行，只有 `Bypass` 能跑）。`.cmd` 内部已经带了 `-ExecutionPolicy Bypass`，等价的手动写法是：

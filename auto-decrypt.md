@@ -21,17 +21,17 @@
 - `--config <FILE>`：配置文件路径，默认为脚本目录下的 `auto-decrypt.config.json`。
 
 ```powershell
-auto-decrypt D:\downloads                # 只用配置里的历史密码猜
-auto-decrypt D:\downloads pwd1 pwd2      # 先试 pwd1、pwd2，再试历史密码
-auto-decrypt D:\downloads --dry-run      # 只认结构，不落盘
-auto-decrypt D:\downloads -o D:\out -r   # 指定输出目录、递归子目录
-auto-decrypt D:\downloads -d 1           # 只解目录里的文件，不往内层压缩包里钻
+auto-decrypt .\downloads                 # 只用配置里的历史密码猜
+auto-decrypt .\downloads pwd1 pwd2       # 先试 pwd1、pwd2，再试历史密码
+auto-decrypt .\downloads --dry-run       # 只认结构，不落盘
+auto-decrypt .\downloads -o .\out -r     # 指定输出目录、递归子目录
+auto-decrypt .\downloads -d 1            # 只解目录里的文件，不往内层压缩包里钻
 ```
 
 解密成功的密码会自动记进 `auto-decrypt.config.json`（脚本目录下，不进 git），下次不传密码也能猜中。
 解开的结果放在 `<目录>/_decrypted/` 下，套娃留下的多余目录层会被压掉（见第 5 节），重名时自动加序号。
 
-**级联默认 5 层**：解出来的文件如果还是压缩包（PDF 信封里通常是 rar，`.tar` 里通常是 7z 分卷），
+**级联默认 5 层**：解出来的文件如果还是压缩包（PDF 信封里通常是 rar，`.tar` / `.zst` / `.lz4` 里通常是 7z 分卷），
 会接着往下解，一直到没有容器或者到第 5 层为止，所以这类文件一次就能拿到里面的图片/视频。
 内层包往往很大，注意留够磁盘；只想解目录里的文件时加 `-d 1`。
 
@@ -42,6 +42,21 @@ auto-decrypt D:\downloads -d 1           # 只解目录里的文件，不往内�
 - 只在**下一层解成功之后**才删它的输入——某一层失败（例如密码不对）时容器留着，换个密码能原地重试；
 - 层数不够（`-d` 用完了）时剩下的容器也留着，没解出来的东西不会丢；
 - 删完顺手把因此变空的目录也删掉，但不会删到输出根目录以外。
+
+### 运行前提：PATH 上的 `7z`
+
+7z、RAR、tar、zstd、LZ4 的解压全部交给 PATH 上的 `7z`（和 `pack-epub`、`calibre-backup` 一样，
+工具不自己实现解压），所以**不同格式对 7z 版本的要求不一样**：
+
+| 格式 | 需要的 7z | 说明 |
+|---|---|---|
+| 7z / RAR / tar | 任意常见版本（官方 7-Zip 就够） | RAR5 要 15.06+；tar 一直支持 |
+| zstd（`.zst`） | **官方 7-Zip 24.01 起** | 24.01 的更新说明里才有「7-Zip now can unpack ZSTD archives」 |
+| LZ4（`.lz4` / `.tar.lz4`） | **官方 7-Zip 至今不支持**，要用 mcmilk 的 [7-Zip ZS](https://github.com/mcmilk/7-Zip-zstd) 或 NanaZip | 本机装的是 7-Zip ZS 22.01，`7z i` 的 Formats 里 lz4 / zstd 都在 |
+
+确认手上的 7z 够不够：`7z i` 看 `Formats:` 里有没有 `zstd`、`lz4` 两行。没有的话那一层会在报告里写成
+「解压失败」、级联停在那里——源文件不动，换一个带对应解码器的 7z 重跑就行。
+7z 太旧导致的失败和密码无关，工具不会把候选密码记进历史。
 
 ---
 
@@ -57,14 +72,17 @@ auto-decrypt D:\downloads -d 1           # 只解目录里的文件，不往内�
 | 一组 `名字.zip.001`、`名字.zip.002`… 且首卷是 ZIP 局部头 | ZIP 分卷（拼起来才是完整的 ZIP，里面可能还是加密的） | 按顺序接成一条流，再当普通 ZIP 解析解密（不落临时文件） |
 | 文件头是 `Rar!\x1a\x07` | RAR4 / RAR5 | 交给 7z 解压 |
 | 文件头第 257 字节处是 `ustar`，或者头部 512 字节的校验和自洽（老式 V7 tar 没有 magic） | 无（tar 格式本身没有加密字段） | 交给 7z 摊开，里层的容器按级联继续解 |
+| 文件头是 `28 B5 2F FD`（前面可能还有若干跳过帧） | 无（zstd 帧里没有加密字段，也不存原始文件名） | 交给 7z 摊开，里层的容器按级联继续解 |
+| 文件头是 `04 22 4D 18`（LZ4 帧）或 `02 21 4C 18`（LZ4 legacy，前面可能还有跳过帧） | 无（LZ4 只是压缩，没有加密字段） | 同上 |
 | 宿主文件（PDF、图片、mp4 视频……）中间/尾部出现 7z 或 RAR 签名 | 同上的加密方式 | 从签名处截出来再解压 |
 
 一张图概括「按结构选解密逻辑」的流程：
 
 ```
-文件 → 读头 512 字节 ─┬─ 7z 签名 ────────────────→ 7z 解压
+文件 → 读文件头 ──────┬─ 7z 签名 ────────────────→ 7z 解压
                      ├─ RAR 签名 ───────────────→ 截取 + 7z 解压
                      ├─ tar（257 字节处 magic / 头部校验和）→ 7z 摊开（无密码）→ 级联
+                     ├─ zstd / LZ4 帧头（跳过跳过帧）→ 7z 摊开（无密码）→ 级联
                      ├─ ZIP 局部头 + 多卷 ──────→ 拼成流 → ZIP 解密器
                      └─ 其它 ─→ 尾部找 ZIP EOCD ─┬─ 找到中央目录（含 ZIP64 布局）→ ZIP 解密器
                                                   └─ 没有 ─→ 扫整个文件找容器签名 → 截取 + 7z 解压
@@ -265,7 +283,7 @@ ZIP 也能切卷（站点常把 `M6.zip` 切成 `.001`/`.002`/`.003` 再各塞�
 
 所以这种「外壳 → 分卷 → 里层 7z」的套娃，`-d` 默认的 5 层足够一次解到底。
 
-### 3.6 tar 只是外壳
+### 3.6 tar / zstd / LZ4 只是外壳
 
 有些来源把「一整组分卷」塞进一个 tar 再发——`553.tar` 里就是 `553.7z.001` / `553.7z.002`。
 下载器见到 `.tar` 就不会按扩展名把 `.001`、`.002` 拼起来，等于给分卷加了一层壳。
@@ -275,7 +293,7 @@ tar 格式里没有加密字段，所以这一层永远是「无密码」的；�
 于是「第一层无密码、第二层有密码」这种资源也能一次解到底：
 
 ```powershell
-auto-decrypt D:\Downloads\LCYH124\0 RLFD     # tar 摊开 → 分卷拼起来 → 用 RLFD 解 7z
+auto-decrypt .\downloads\示例\0 RLFD         # tar 摊开 → 分卷拼起来 → 用 RLFD 解 7z
 ```
 
 几个实现细节：
@@ -289,6 +307,32 @@ auto-decrypt D:\Downloads\LCYH124\0 RLFD     # tar 摊开 → 分卷拼起来 �
   size 字段也要像 tar。认不出来的话 7z 解出来的 tar 就停在原地，整条级联断在这一层；
 - **tar 也参与级联探测**：外层是 ZIP、里面套着 tar 时，`ProbablyContainer` 同样要认得出 tar，
   否则 tar 摊不开，里面的分卷永远解不到。
+
+### 3.7 zstd / LZ4 外壳
+
+比 tar 更极端的是纯压缩外壳：站点把整个 7z 或 tar 再 zstd / LZ4 一遍，名字常常是随手起的
+（实测 `001.jpg.zst` 摊开是一个加密 7z，`夕三31.zst` 摊开是 `夕三31.tar`，里面又是 `夕三31.tar.lz4`）。
+这种文件靠扩展名完全看不出里面是什么，而且**压缩过的数据里扫不到里层的容器签名**——「尾部拼接」那条路
+对它是瞎的，只有恰好没被压住的那一小段数据里才会露出 `37 7A BC AF 27 1C`（`001.jpg.zst` 就属于这种
+偶然能认出来的情况，重压一下就不行了）。所以必须靠帧头识别：
+
+| 格式 | 帧头 | 备注 |
+|---|---|---|
+| zstd | `28 B5 2F FD` | 官方 7-Zip 从 24.01 起支持解压 |
+| LZ4 | `04 22 4D 18` | 官方 7-Zip 不支持，要 mcmilk 的 7-Zip ZS 或 NanaZip |
+| LZ4 legacy | `02 21 4C 18` | 老版 lz4 工具写出来的 |
+
+两个坑：
+
+- **真帧前面可能有「跳过帧」**。`lz4` 命令行工具会在帧前补一个跳过帧记原始大小，zstd 用它放嵌入字典，
+  magic 是 `0x184D2A50`~`0x184D2A5F`、后面跟 4 字节长度。真实资源里的 `夕三31.tar.lz4` 头 12 字节是
+  `50 2A 4D 18 04 00 00 00 3A F9 00 00`，真帧从偏移 12 才开始——只看头 4 字节会认不出来，整条级联就停在
+  这一层（`SkipSkippableFrames` 负责跳过它们，最多 8 个，探测读头部 64 KB）；
+- **摊开后的名字可能骗人**。zstd / LZ4 帧里都不存原始文件名，7z 摊开时用外壳文件名去掉扩展名当内层名字，
+  于是 `001.jpg.zst` 摊出来叫 `001.jpg`、实际是 7z。探测只看签名不看扩展名，级联照样能认出来。
+
+同样是「无密码」的一层：`ZstdDecryptor` / `Lz4Decryptor` 和 tar 一样关掉 `CanBeEncrypted`，
+只解一次，密码留给里层。它们和 tar 共用 `UnencryptedShellDecryptor`：不试密码、不拼接，原文件直接交给 7z。
 
 ---
 
@@ -350,6 +394,8 @@ auto-decrypt D:\Downloads\LCYH124\0 RLFD     # tar 摊开 → 分卷拼起来 �
 ├── 231867/                     # 两个伪装 mp4 里各装一卷、跨目录成组拼起来再解出来的内容
 │   ├── 001.mp4
 │   └── 002.mp4
+├── 001/                        # zst → 7z 的套娃：001.jpg.zst 摊出 001.jpg、7z 里又是 001/
+│   └── 4395665_cd4604ab03/...
 └── 千澄(脆弱创可贴) 风纪委员 [22P-32MB]/   # 解出来就是一层目录时，直接提到 _decrypted 下
     ├── 001.jpg
     └── 002.jpg
@@ -362,6 +408,8 @@ auto-decrypt D:\Downloads\LCYH124\0 RLFD     # tar 摊开 → 分卷拼起来 �
 
 - 每层解密都会按内层容器的基名建一个目录，套娃时会留下 `553/553/` 这种重复；中间产物删掉之后，
   这种「父目录里只剩它一个」的中间层会被逐层压掉；
+- 外壳目录正好跟压缩包里的顶层文件夹同名时（`001.jpg.zst` → `001.jpg` → 7z 里的 `001/`），搬内容会撞上
+  目标路径，直接把同名的那层子目录顶替上来，结果还是 `_decrypted/001/`，不会留下 `001/001/001/`；
 - 如果最终内容就是**一层目录**（例如 7z 里是一个「标题」文件夹），会直接把它提到 `_decrypted` 下，
   重名时加序号；压缩包里的文件夹跟源文件同名（`title.7z` 里是 `title/`）时也只会留一个 `title/`。
   所以 `553.tar`（里面是加密的 `553.7z`、7z 里是 `千澄…/`）解出来就是 `_decrypted/千澄…/001.jpg`；
@@ -376,7 +424,8 @@ auto-decrypt D:\Downloads\LCYH124\0 RLFD     # tar 摊开 → 分卷拼起来 �
 ## 6. 回归测试
 
 测试夹具在 `tests/auto-decrypt/fixtures/`，都是几 KB 的小文件，跟着仓库一起走；
-生成脚本是 `tests/auto-decrypt/fixtures/generate.ps1`（需要 `7z` 在 PATH 上）。
+生成脚本是 `tests/auto-decrypt/fixtures/generate.ps1`（需要 `7z` 在 PATH 上；`compressed/` 下那两个还要
+7z 能压 zstd / LZ4，不支持就跳过那一段，已提交的夹具不受影响）。
 
 | 夹具 | 覆盖点 |
 |---|---|
@@ -393,6 +442,8 @@ auto-decrypt D:\Downloads\LCYH124\0 RLFD     # tar 摊开 → 分卷拼起来 �
 | `disguise/mp4-rar.mp4` | 伪装 mp4 + 尾部拼接的 RAR（生成时需要 WinRAR 的 `Rar.exe`） |
 | `tar/volumes.tar` | 第一层无密码的 tar，里面是加密的 7z 分卷（`553.tar` 这种资源的形态） |
 | `tar/v7.tar` | 老式 V7 tar（没有 ustar magic，只能靠头部校验和认） |
+| `compressed/001.jpg.zst` | zstd 外壳，摊开是名字骗人的加密 7z（`001.jpg` 其实是 7z，和真实资源同形） |
+| `compressed/volumes.tar.lz4` | LZ4 外壳，摊开是 tar、tar 里是加密的 7z 分卷（级联三层） |
 | `zipcrypto/zipcrypto.zip` | 传统 ZipCrypto（一个 STORED、一个 DEFLATE 成员） |
 | `splitzip/outer.zip` | ZipCrypto 外壳里装着「被切成两段的 zip」（外壳 + 分卷两级套） |
 
@@ -405,10 +456,12 @@ dotnet test tests/auto-decrypt/AutoDecrypt.Tests.csproj
 ## 7. 已知限制
 
 - ZIP 只支持 WinZip AES 和 ZipCrypto；bzip2 / Deflate64 这类压缩方法仍会明确报「暂不支持」。
-- tar 认 ustar / GNU 的 magic，以及校验和说得通的 V7 tar；`.tar.gz` / `.tgz` 这种又套了一层 gzip 的，以及
-  校验和不对的残缺 tar 不在范围内。
+- tar 认 ustar / GNU 的 magic，以及校验和说得通的 V7 tar；`.tar.gz` / `.tar.xz` / `.tgz` 这种又套了一层
+  gzip / xz 的，以及校验和不对的残缺 tar 不在范围内。
+- zstd / LZ4 外壳靠 PATH 上的 `7z` 摊开，前者要 7-Zip 24.01+、后者要 7-Zip ZS / NanaZip 这类带 LZ4 的
+  版本；7z 版本不够时报告里会写「解压失败」，级联停在这一层（判断方法见前面的「运行前提」）。
 - ZIP 的 ZIP64 结构解析了，但只用于定位；超大成员仍然按 32 位字段优先，遇到 `0xFFFFFFFF` 会读 zip64 值。
-- 7z / RAR 的解压依赖 PATH 上的 `7z`（与 `pack-epub`、`calibre-backup` 相同的前提）。
+- 7z / RAR / tar 的解压同样依赖 PATH 上的 `7z`（与 `pack-epub`、`calibre-backup` 相同的前提）。
 - 分卷只认「3 位数字编号」这一种；`part1.rar` / `.z01` 这类多卷格式不在支持范围内。
 - 首卷伪装成 `名字.7z.exe` / `名字.zip.exe` 的能认出来（按拼接处理）；RAR 的分卷各卷有自己的头，
   拼不起来，`.rar.exe` 这类首卷仍按普通文件处理。

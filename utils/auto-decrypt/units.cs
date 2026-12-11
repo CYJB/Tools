@@ -1,6 +1,7 @@
 #!/usr/bin/env -S dotnet --
 #nullable enable
 
+using System.Buffers.Binary;
 using System.Text.RegularExpressions;
 
 /// <summary>容器类型。</summary>
@@ -18,6 +19,10 @@ public enum ContainerKind
 	Rar,
 	/// <summary>tar（本身不加密，只是把内层压缩包原样摊出来）。</summary>
 	Tar,
+	/// <summary>zstd 压缩流（<c>.zst</c>，本身不加密，摊开之后里层通常还是容器）。</summary>
+	Zstd,
+	/// <summary>LZ4 压缩流（<c>.lz4</c> / <c>.tar.lz4</c>，本身不加密）。</summary>
+	Lz4,
 }
 
 /// <summary>
@@ -57,8 +62,16 @@ public static class UnitScanner
 	private static readonly Regex VolumePattern = new(
 		@"^(?<stem>.+)\.(?<token>(?:[^.\d\\/]*\d){3})(?<tail>(?:\.[^./\\]+)?)$", RegexOptions.Compiled);
 
-	/// <summary>分卷基名里要再剥一层的压缩包扩展名。</summary>
-	private static readonly string[] ArchiveExtensions = [".7z", ".zip", ".rar"];
+	/// <summary>
+	/// 基名里要一层层剥掉的「外壳」扩展名：压缩包（7z / zip / rar）、tar，以及解压之后里层通常还是容器的
+	/// 外层压缩（zstd / lz4 / gzip / xz / bzip2）。
+	/// </summary>
+	/// <remarks>
+	/// 这类外壳会套好几层（<c>夕三31.tar.lz4</c> → <c>夕三31.tar</c> → <c>夕三31</c>），只剥一层的话每层都会
+	/// 留下一个「只用来放一个文件」的目录，名字还越来越长。剥到认不出的扩展名为止，输出目录才是干净的。
+	/// </remarks>
+	private static readonly string[] ShellExtensions =
+		[".7z", ".zip", ".rar", ".tar", ".zst", ".zstd", ".lz4", ".gz", ".xz", ".bz2", ".tgz"];
 
 	/// <summary>
 	/// 首卷可以被伪装成 <c>名字.7z.exe</c> 的压缩包类型。这类分卷拼起来就是完整的归档，
@@ -193,16 +206,21 @@ public static class UnitScanner
 	}
 
 	/// <summary>
-	/// 从文件名推出输出基名：去掉分卷序号、再剥一层压缩包扩展名。
+	/// 从文件名推出输出基名：去掉分卷序号、再一层层剥掉外壳扩展名。
 	/// </summary>
 	public static string BaseNameOf(string fileName)
 	{
 		Match match = VolumePattern.Match(fileName);
-		string stem = match.Success ? match.Groups["stem"].Value : Path.GetFileNameWithoutExtension(fileName);
-		string extension = Path.GetExtension(stem);
-		return ArchiveExtensions.Contains(extension, StringComparer.OrdinalIgnoreCase)
-			? Path.GetFileNameWithoutExtension(stem)
-			: stem;
+		string name = match.Success ? match.Groups["stem"].Value : Path.GetFileNameWithoutExtension(fileName);
+		while (true)
+		{
+			string extension = Path.GetExtension(name);
+			if (!ShellExtensions.Contains(extension, StringComparer.OrdinalIgnoreCase))
+			{
+				return name;
+			}
+			name = Path.GetFileNameWithoutExtension(name);
+		}
 	}
 }
 
@@ -244,6 +262,20 @@ public static class ArchiveProber
 	/// <c>ustar  \0</c>，前 5 字节都是 <c>ustar</c>。
 	/// </summary>
 	private static readonly byte[] TarSignature = [0x75, 0x73, 0x74, 0x61, 0x72];
+	/// <summary>zstd 帧头的 magic（<c>0xFD2FB528</c> 小端）。</summary>
+	private static readonly byte[] ZstdSignature = [0x28, 0xB5, 0x2F, 0xFD];
+	/// <summary>LZ4 帧格式的 magic（<c>0x184D2204</c> 小端）。</summary>
+	private static readonly byte[] Lz4Signature = [0x04, 0x22, 0x4D, 0x18];
+	/// <summary>LZ4 旧（legacy）格式的 magic（<c>0x184C2102</c> 小端）。</summary>
+	private static readonly byte[] Lz4LegacySignature = [0x02, 0x21, 0x4C, 0x18];
+	/// <summary>探测压缩外壳时读的头部长度：真帧前面可能夹着一段跳过帧，要读得下整段。</summary>
+	private const int CompressionHeadLength = 64 * 1024;
+	/// <summary>zstd / LZ4 的「跳过帧」magic 区间起点（<c>0x184D2A50</c>）。</summary>
+	private const uint SkippableFrameFirst = 0x184D2A50;
+	/// <summary>「跳过帧」magic 区间终点（<c>0x184D2A5F</c>）。</summary>
+	private const uint SkippableFrameLast = 0x184D2A5F;
+	/// <summary>最多跳过几个跳过帧，避免坏数据把探测卡在循环里。</summary>
+	private const int MaxSkippableFrames = 8;
 	/// <summary><see cref="TarSignature"/> 在文件头里的偏移。</summary>
 	private const int TarSignatureOffset = 257;
 	/// <summary>tar 文件头（一个块）的长度：老式 V7 tar 没有 magic，只能读到整个头再验校验和。</summary>
@@ -287,6 +319,15 @@ public static class ArchiveProber
 		if (HasTarSignature(head))
 		{
 			probe.Kind = ContainerKind.Tar;
+			return probe;
+		}
+		// zstd / LZ4 外壳：压缩流本身没有加密字段，里层的 7z / tar 才是真正要处理的东西。
+		// 必须在这一步就认出来：摊开的动作交给 7z，而「尾部拼接」那条路对压缩过的流是瞎的
+		// （只有没被压住的那一小段原始数据里才会露出里层的容器签名）。
+		ContainerKind? compressedShell = DetectCompressedShell(unit.FirstFile);
+		if (compressedShell != null)
+		{
+			probe.Kind = compressedShell.Value;
 			return probe;
 		}
 		// 分卷的后续卷只是数据片段，结构上认不出来；只看首卷的签名。
@@ -342,9 +383,9 @@ public static class ArchiveProber
 	}
 
 	/// <summary>头部是否以指定签名开头。</summary>
-	private static bool StartsWith(byte[] head, byte[] signature)
+	private static bool StartsWith(ReadOnlySpan<byte> head, ReadOnlySpan<byte> signature)
 	{
-		return head.Length >= signature.Length && head.AsSpan(0, signature.Length).SequenceEqual(signature);
+		return head.Length >= signature.Length && head[..signature.Length].SequenceEqual(signature);
 	}
 
 	/// <summary>
@@ -361,6 +402,68 @@ public static class ArchiveProber
 	public static bool HasTarSignature(string path)
 	{
 		return HasTarSignature(ReadHead(path, TarHeaderLength));
+	}
+
+	/// <summary>文件头是不是 zstd / LZ4 压缩流（这类外壳本身不加密，摊开之后里层通常还是容器）。</summary>
+	public static bool HasCompressedSignature(string path) => DetectCompressedShell(path) != null;
+
+	/// <summary>
+	/// 认 zstd / LZ4 压缩外壳，返回对应的容器类型；不是压缩流时返回 null。
+	/// </summary>
+	/// <remarks>
+	/// 两种格式都允许在真帧前面放若干个「跳过帧」（magic <c>0x184D2A50</c>~<c>0x184D2A5F</c>）：
+	/// <c>lz4</c> 命令行工具用它记原始大小，zstd 用它放嵌入字典。真实资源里的 <c>夕三31.tar.lz4</c>
+	/// 头 12 字节就是 <c>50 2A 4D 18 04 00 00 00 3A F9 00 00</c>，真帧从偏移 12 才开始，
+	/// 只看头 4 字节会认不出来、整条级联就停在这一层。
+	/// 跳过帧的载荷要读得进头部窗口（64 KB）才认得出；嵌入字典大到超出这个窗口的包按「认不出」处理，
+	/// 级联停在压缩这一层——这种包在下载站资源里几乎见不到，为它每次多读几百 KB 不划算。
+	/// </remarks>
+	private static ContainerKind? DetectCompressedShell(string path)
+	{
+		byte[] head = ReadHead(path, CompressionHeadLength);
+		int offset = SkipSkippableFrames(head);
+		if (offset < 0)
+		{
+			return null;
+		}
+		ReadOnlySpan<byte> magic = head.AsSpan(offset);
+		if (StartsWith(magic, ZstdSignature))
+		{
+			return ContainerKind.Zstd;
+		}
+		if (StartsWith(magic, Lz4Signature) || StartsWith(magic, Lz4LegacySignature))
+		{
+			return ContainerKind.Lz4;
+		}
+		return null;
+	}
+
+	/// <summary>
+	/// 跳过 zstd / LZ4 的「跳过帧」，返回真正帧头在头部缓冲区里的偏移；跳过帧超出缓冲区时返回 -1。
+	/// </summary>
+	private static int SkipSkippableFrames(ReadOnlySpan<byte> head)
+	{
+		int offset = 0;
+		for (int frames = 0; frames < MaxSkippableFrames; frames++)
+		{
+			if (offset + 8 > head.Length)
+			{
+				return -1;
+			}
+			uint magic = BinaryPrimitives.ReadUInt32LittleEndian(head[offset..]);
+			if (magic is < SkippableFrameFirst or > SkippableFrameLast)
+			{
+				return offset;
+			}
+			uint size = BinaryPrimitives.ReadUInt32LittleEndian(head[(offset + 4)..]);
+			long next = offset + 8L + size;
+			if (next >= head.Length)
+			{
+				return -1;
+			}
+			offset = (int)next;
+		}
+		return -1;
 	}
 
 	/// <summary>字节头里的 257 字节处是不是 tar 的 magic。</summary>

@@ -238,6 +238,13 @@ public sealed class AutoDecryptEngine(PasswordBook passwords, Action<string>? on
 			{
 				moves.Add((dir, parent));
 				log?.Invoke($"压掉多余的一层目录：{dir}");
+				continue;
+			}
+			// 压缩包里的顶层目录跟这一层目录同名（001.jpg.zst → 001.jpg → 001/001/）时，搬内容会撞名字，
+			// 直接把同名的那层子目录提上来顶替自己：路径没变，报告里的位置也不用改。
+			if (CollapseSameNamedSubdirectory(dir))
+			{
+				log?.Invoke($"压掉同名的一层目录：{dir}");
 			}
 		}
 		// 顶层目录里只剩一个子目录时，把它提到输出根目录下（重名时加序号）。
@@ -279,9 +286,59 @@ public sealed class AutoDecryptEngine(PasswordBook passwords, Action<string>? on
 				continue;
 			}
 			moves.Add((dir, target));
+			// 报告里可能正好指着被提上来的那个子目录（它往往是下一层解密的输出目录），一并改到新位置。
+			moves.Add((source, target));
 			log?.Invoke($"把 {name} 提到输出根目录：{target}");
 		}
 		return moves;
+	}
+
+	/// <summary>
+	/// 目录里只有一个和它同名的子目录时，让那层子目录顶替自己：<c>001.jpg/001/001/</c> → <c>001.jpg/001/</c>。
+	/// </summary>
+	/// <remarks>
+	/// 每层解密都按内层容器的基名建目录，而压缩包自己的顶层文件夹常常正好同名（<c>001.jpg.zst</c> 摊出来的
+	/// 7z 落在 <c>001.jpg/001/</c> 里，7z 里又是一层 <c>001/</c>）。这时搬内容会撞上目标路径，
+	/// 只能让同名的那层顶替上来；路径没变，报告里的输出位置也不用改。
+	/// </remarks>
+	private static bool CollapseSameNamedSubdirectory(string directory)
+	{
+		string? parent = Path.GetDirectoryName(directory);
+		string name = Path.GetFileName(directory);
+		string[] entries = Directory.GetFileSystemEntries(directory);
+		if (parent == null || entries.Length != 1 || !Directory.Exists(entries[0])
+			|| !string.Equals(Path.GetFileName(entries[0]), name, StringComparison.OrdinalIgnoreCase))
+		{
+			return false;
+		}
+		// 先整个挪到旁边的临时名字，再把里面的同名目录搬回原位（挪着挪着失败就还原）。
+		string spare = Path.Combine(parent, $"~auto-decrypt-{Guid.NewGuid():N}");
+		try
+		{
+			Directory.Move(directory, spare);
+			try
+			{
+				Directory.Move(Path.Combine(spare, name), directory);
+			}
+			catch
+			{
+				Directory.Move(spare, directory);
+				throw;
+			}
+			try
+			{
+				Directory.Delete(spare);
+			}
+			catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+			{
+				// 空壳删不掉不影响结果。
+			}
+			return true;
+		}
+		catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+		{
+			return false;
+		}
 	}
 
 	/// <summary>把目录里的东西搬到另一个目录，然后删掉空掉的自己。</summary>
@@ -321,21 +378,31 @@ public sealed class AutoDecryptEngine(PasswordBook passwords, Action<string>? on
 		for (int pass = 0; pass <= moves.Count; pass++)
 		{
 			bool changed = false;
+			// 先只认「整条路径正好是被移动的那个目录」：父目录的前缀规则必须让位，否则
+			// 001.jpg 提到根目录这条规则会先把 001.jpg/001 改成 001/001，压掉同名目录的那条就匹配不上了。
 			foreach ((string from, string to) in moves)
 			{
-				if (string.Equals(from, to, StringComparison.OrdinalIgnoreCase))
-				{
-					continue;
-				}
-				if (string.Equals(path, from, StringComparison.OrdinalIgnoreCase))
+				if (!string.Equals(from, to, StringComparison.OrdinalIgnoreCase)
+					&& string.Equals(path, from, StringComparison.OrdinalIgnoreCase))
 				{
 					path = to;
 					changed = true;
 				}
-				else if (path.StartsWith(from + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+			}
+			if (!changed)
+			{
+				foreach ((string from, string to) in moves)
 				{
-					path = to + path[from.Length..];
-					changed = true;
+					if (string.Equals(from, to, StringComparison.OrdinalIgnoreCase))
+					{
+						continue;
+					}
+					if (path.StartsWith(from + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+					{
+						path = to + path[from.Length..];
+						changed = true;
+						break;
+					}
 				}
 			}
 			if (!changed)
@@ -451,8 +518,10 @@ public sealed class AutoDecryptEngine(PasswordBook passwords, Action<string>? on
 		string file = unit.FirstFile;
 		try
 		{
-			// 7z / RAR / ZIP 的签名在文件头；tar 的 magic 在头部 257 字节处（老式 V7 tar 没有 magic，按校验和认）。
-			if (ArchiveProber.HasArchiveSignature(file) || ArchiveProber.HasTarSignature(file))
+			// 7z / RAR / ZIP 的签名在文件头；tar 的 magic 在头部 257 字节处（老式 V7 tar 没有 magic，按校验和认）；
+			// zstd / LZ4 这种纯压缩外壳只看头部 4 字节，摊开之后里层还要接着解。
+			if (ArchiveProber.HasArchiveSignature(file) || ArchiveProber.HasTarSignature(file)
+				|| ArchiveProber.HasCompressedSignature(file))
 			{
 				return true;
 			}
