@@ -230,11 +230,9 @@ public sealed class AutoDecryptEngine(PasswordBook passwords, Action<string>? on
 				continue;
 			}
 			string[] entries = Directory.GetFileSystemEntries(parent);
-			if (entries.Length != 1 || !string.Equals(entries[0], dir, StringComparison.OrdinalIgnoreCase))
-			{
-				continue;
-			}
-			if (MoveContents(dir, parent))
+			// 「父目录里只剩它一个」才谈得上把内容上提一层；同级还有别的兄弟时不能动。
+			if (entries.Length == 1 && string.Equals(entries[0], dir, StringComparison.OrdinalIgnoreCase)
+				&& MoveContents(dir, parent))
 			{
 				moves.Add((dir, parent));
 				log?.Invoke($"压掉多余的一层目录：{dir}");
@@ -242,6 +240,8 @@ public sealed class AutoDecryptEngine(PasswordBook passwords, Action<string>? on
 			}
 			// 压缩包里的顶层目录跟这一层目录同名（001.jpg.zst → 001.jpg → 001/001/）时，搬内容会撞名字，
 			// 直接把同名的那层子目录提上来顶替自己：路径没变，报告里的位置也不用改。
+			// 这一条跟兄弟目录的多少无关——13 个压缩包各自带一层同名顶层文件夹时，
+			// 每个 <包名>/<同名文件夹>/ 都要压掉，不然结果里会留下 Vol.NN/Vol.NN/ 这种重复。
 			if (CollapseSameNamedSubdirectory(dir))
 			{
 				log?.Invoke($"压掉同名的一层目录：{dir}");

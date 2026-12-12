@@ -93,6 +93,138 @@ public sealed class CliTests
 		}
 	}
 
+	/// <summary>
+	/// 成员名不带 UTF-8 标志位时按 GBK 解：中文环境打出来的 ZIP 名字都是本地代码页的字节，
+	/// 解错的话落盘就是 <c>±¦Ê¯Ö®¹ú</c> 这种「目录名乱码」。
+	/// </summary>
+	/// <remarks>
+	/// 用命令行层跑是有意的：代码页是进程级的，同一个测试进程里前面的用例（7z 那条路）已经把
+	/// GBK 解码器注册上了，单元层再断言就抓不到「ZIP 这条路径忘了注册」这个 bug。
+	/// </remarks>
+	[Fact]
+	public void DecodesGbkMemberNames()
+	{
+		(string? tool, string log) = ToolBuilder.Get();
+		Assert.True(tool != null, log);
+		string workspace = TestPaths.NewWorkspace("cli-gbk");
+		try
+		{
+			// 「宝石之国.txt」的 GBK 字节。
+			byte[] rawName = [0xB1, 0xA6, 0xCA, 0xAF, 0xD6, 0xAE, 0xB9, 0xFA,
+				(byte)'.', (byte)'t', (byte)'x', (byte)'t'];
+			string archive = Path.Combine(workspace, "gbk.zip");
+			File.WriteAllBytes(archive, BuildStoredZip(rawName, "payload"u8.ToArray()));
+			string config = Path.Combine(workspace, "auto-decrypt.config.json");
+			string output = Path.Combine(workspace, "out");
+			(int exitCode, string text) = TestPaths.Run(tool!,
+				[workspace, "-o", output, "--config", config], workspace);
+
+			Assert.True(exitCode == 0, text);
+			string extracted = Path.Combine(output, "gbk", "宝石之国.txt");
+			Assert.True(File.Exists(extracted), $"{text}\n实际落盘："
+				+ string.Join(" | ", Directory.EnumerateFileSystemEntries(output, "*", SearchOption.AllDirectories)));
+			Assert.Equal("payload", File.ReadAllText(extracted));
+		}
+		finally
+		{
+			TestPaths.Cleanup(workspace);
+		}
+	}
+
+	/// <summary>
+	/// 每个压缩包都自带一层跟包同名的顶层文件夹时，每个都要压掉——哪怕输出目录里还有别的兄弟目录。
+	/// </summary>
+	/// <remarks>
+	/// 只在「父目录里只剩它一个」时才压同名层的话，十几个卷各自带 <c>A/A/</c> 的结构会原样留下，
+	/// 结果里就是满屏 <c>Vol.NN/Vol.NN/</c>。这里用两个包制造「有兄弟」的场景。
+	/// </remarks>
+	[Fact]
+	public void CollapsesSameNamedFolderInEachSibling()
+	{
+		(string? tool, string log) = ToolBuilder.Get();
+		Assert.True(tool != null, log);
+		string workspace = TestPaths.NewWorkspace("cli-siblings");
+		try
+		{
+			File.WriteAllBytes(Path.Combine(workspace, "first.zip"),
+				BuildStoredZip("first/01.txt"u8.ToArray(), "one"u8.ToArray()));
+			File.WriteAllBytes(Path.Combine(workspace, "second.zip"),
+				BuildStoredZip("second/02.txt"u8.ToArray(), "two"u8.ToArray()));
+			string config = Path.Combine(workspace, "auto-decrypt.config.json");
+			string output = Path.Combine(workspace, "out");
+			(int exitCode, string text) = TestPaths.Run(tool!,
+				[workspace, "-o", output, "--config", config], workspace);
+
+			Assert.True(exitCode == 0, text);
+			Assert.True(File.Exists(Path.Combine(output, "first", "01.txt")), text);
+			Assert.True(File.Exists(Path.Combine(output, "second", "02.txt")), text);
+			Assert.False(Directory.Exists(Path.Combine(output, "first", "first")), text);
+			Assert.False(Directory.Exists(Path.Combine(output, "second", "second")), text);
+		}
+		finally
+		{
+			TestPaths.Cleanup(workspace);
+		}
+	}
+
+	/// <summary>
+	/// 手写一个只有一个 STORED 成员的最小 ZIP：成员名直接用给定字节写、不带 UTF-8 标志位，
+	/// 模拟中文 Windows / 老工具打出来的包（System.IO.Compression 只会老老实实写 UTF-8）。
+	/// </summary>
+	private static byte[] BuildStoredZip(byte[] rawName, byte[] content)
+	{
+		uint crc = Crc32.Update(0, content);
+		using MemoryStream stream = new();
+		using (BinaryWriter writer = new(stream, System.Text.Encoding.UTF8, leaveOpen: true))
+		{
+			// 局部头。
+			writer.Write(0x04034B50u);
+			writer.Write((ushort)20);
+			writer.Write((ushort)0);
+			writer.Write((ushort)0);
+			writer.Write((ushort)0);
+			writer.Write((ushort)0);
+			writer.Write(crc);
+			writer.Write((uint)content.Length);
+			writer.Write((uint)content.Length);
+			writer.Write((ushort)rawName.Length);
+			writer.Write((ushort)0);
+			writer.Write(rawName);
+			writer.Write(content);
+			uint cdOffset = (uint)stream.Position;
+			// 中央目录。
+			writer.Write(0x02014B50u);
+			writer.Write((ushort)20);
+			writer.Write((ushort)20);
+			writer.Write((ushort)0);
+			writer.Write((ushort)0);
+			writer.Write((ushort)0);
+			writer.Write((ushort)0);
+			writer.Write(crc);
+			writer.Write((uint)content.Length);
+			writer.Write((uint)content.Length);
+			writer.Write((ushort)rawName.Length);
+			writer.Write((ushort)0);
+			writer.Write((ushort)0);
+			writer.Write((ushort)0);
+			writer.Write((ushort)0);
+			writer.Write(0u);
+			writer.Write(0u);
+			writer.Write(rawName);
+			uint cdSize = (uint)stream.Position - cdOffset;
+			// EOCD。
+			writer.Write(0x06054B50u);
+			writer.Write((ushort)0);
+			writer.Write((ushort)0);
+			writer.Write((ushort)1);
+			writer.Write((ushort)1);
+			writer.Write(cdSize);
+			writer.Write(cdOffset);
+			writer.Write((ushort)0);
+		}
+		return stream.ToArray();
+	}
+
 	/// <summary>中间那层容器解完就删掉（默认行为），最终内容和源文件都还在。</summary>
 	[SevenZFact]
 	public void CleansIntermediates()

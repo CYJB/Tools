@@ -120,6 +120,14 @@ zstd 也允许（放嵌入字典）；只看头 4 字节会认不出来，级联
 `report.Rows[].Output` 会按移动记录（`MapPath`）改到新位置，`LiftsSingleTopDirectoryToRoot`、
 `FlattensTarCascadeIntoTitleDirectory` 覆盖这两步。
 
+**成员名不带 UTF-8 标志位时要按 GBK 解。** 中文 Windows / 老工具打的 ZIP，名字是本地代码页的字节
+（「宝石之国」= `b1 a6 ca af d6 ae b9 fa`），而 .NET 默认没有 GBK 解码器，`Encoding.GetEncoding(936)`
+会抛 `NotSupportedException` 掉到 Latin-1 兜底，落盘就是 `±¦Ê¯Ö®¹ú` 这种「解压后目录名乱码」。
+`CliTests.DecodesGbkMemberNames` 在**命令行层**跑这条：代码页是进程级的，同一个测试进程里前面的用例
+（7z 那条路会 `CodePages.RegisterGBK()`）已经把解码器注册上了，单元层再断言就抓不到「ZIP 这条路径忘了注册」。
+夹里的 zip 是测试里手写的（`BuildStoredZip`，成员名直接写 GBK 字节、标志位为 0），因为
+`System.IO.Compression` 只会老老实实写 UTF-8 名字。
+
 **需要 7z 的用例用 `[SevenZFact]`。** 没装 7z 时它把 `Skip` 写上而不是失败——分卷、RAR 的
 解压本来就是调外部 7z 完成的，缺工具不是代码的问题。
 

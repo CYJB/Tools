@@ -1,4 +1,5 @@
 #!/usr/bin/env -S dotnet --
+#:include ../code-pages.cs
 #nullable enable
 
 using System.Buffers.Binary;
@@ -396,27 +397,57 @@ public static class ZipProbe
 		return members;
 	}
 
-	/// <summary>解析成员名的编码（UTF-8 标志位优先，否则按 UTF-8 → GBK → Latin-1 退让）。</summary>
+	/// <summary>解析成员名的编码（UTF-8 标志位优先，否则按 UTF-8 → GBK → GB18030 → Latin-1 退让）。</summary>
+	/// <remarks>
+	/// 没打 UTF-8 标志位（0x800）的包，名字是按打档机器的本地代码页写的：简体中文环境里是 GBK
+	/// （「宝石之国」是 <c>b1 a6 ca af d6 ae b9 fa</c>）。.NET 默认不带 GBK 解码器，
+	/// 必须先注册 <see cref="CodePagesEncodingProvider"/>，否则 <see cref="Encoding.GetEncoding(int)"/>
+	/// 抛 <see cref="NotSupportedException"/> 直接掉到 Latin-1 兜底 —— 那串 GBK 字节就会被当成
+	/// 单字节字符原样落成 <c>±¦Ê¯Ö®¹ú</c>，也就是下载站资源里常见的那种「解压后目录名乱码」。
+	/// </remarks>
 	private static string DecodeName(byte[] raw, int flags)
 	{
 		if ((flags & 0x800) != 0)
 		{
 			return Encoding.UTF8.GetString(raw);
 		}
-		try
+		if (TryDecode(raw, new UTF8Encoding(false, true), out string utf8))
 		{
-			return new UTF8Encoding(false, true).GetString(raw);
+			return utf8;
 		}
-		catch (DecoderFallbackException)
+		// 国标编码的包（老工具 / 中文 Windows 打出来的 ZIP）只能靠代码页解。
+		CodePages.RegisterGBK();
+		// 936（GBK）之后再来一次 54936（GB18030，GBK 的超集）：生僻字只有 GB18030 认得。
+		foreach (int codePage in (int[])[936, 54936])
 		{
 			try
 			{
-				return Encoding.GetEncoding(936).GetString(raw);
+				if (TryDecode(raw, Encoding.GetEncoding(codePage, EncoderFallback.ExceptionFallback,
+					DecoderFallback.ExceptionFallback), out string national))
+				{
+					return national;
+				}
 			}
 			catch (Exception e) when (e is ArgumentException or NotSupportedException)
 			{
-				return Encoding.Latin1.GetString(raw);
+				// 运行时的代码页被裁掉了（AOT / 精简过的 .NET），继续往后退。
 			}
+		}
+		return Encoding.Latin1.GetString(raw);
+	}
+
+	/// <summary>按指定编码解字节，解不出来（有非法序列）时返回 false。</summary>
+	private static bool TryDecode(byte[] raw, Encoding encoding, out string text)
+	{
+		try
+		{
+			text = encoding.GetString(raw);
+			return true;
+		}
+		catch (DecoderFallbackException)
+		{
+			text = "";
+			return false;
 		}
 	}
 
