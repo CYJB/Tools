@@ -25,6 +25,9 @@ ZIP 的 AES 信封由 7-Zip 的 `-tzip -mem=AESxxx` 生成，是独立实现，�
 压成（名字故意叫 jpg，对应真实资源里那种误导），`volumes.tar.lz4` 由 `7z a -tlz4` 压 `tar/volumes.tar`。
 这两段需要带 zstd / LZ4 编码的 7z（官方从 24.01 起有 zstd，LZ4 要 7-Zip ZS / NanaZip），没有就跳过；
 另外 7-Zip ZS 22.01 给这两种格式传 `-mtm=off` 会报「参数错误」，所以生成时没带 $stamp。
+`apate/` 夹具由脚本按 Apate 的布局直接拼出来（面具头 + 主体 + 反序原文件头 + 4 字节长度）；
+`spanned/` 夹具是把 7-Zip 生成的普通 ZIP 改写成老式分卷：首卷补 4 字节分卷标记、按成员局部头边界切卷、
+中央目录每条写上「起始卷号 + 相对该卷的偏移」、EOCD 的中央目录偏移改成相对该卷。
 
 | 夹具 | 覆盖点 |
 |:----:|--------|
@@ -45,6 +48,10 @@ ZIP 的 AES 信封由 7-Zip 的 `-tzip -mem=AESxxx` 生成，是独立实现，�
 | `compressed/volumes.tar.lz4` | LZ4 外壳，摊开是 tar、tar 里是加密的 7z 分卷（级联三层） |
 | `zipcrypto/zipcrypto.zip` | 传统 ZipCrypto：一个 STORED、一个 DEFLATE 成员 |
 | `splitzip/outer.zip` | ZipCrypto 外壳里装着「被切成两段的 zip」（外壳 + ZIP 分卷两级套） |
+| `spanned/archive.z01` / `.z02` / `.zip` | PKZIP 老式分卷：首卷带 4 字节标记，中央目录按「卷号 + 卷内偏移」记录 |
+| `apate/disguised.mp4` | Apate 伪装的自定义面具（原文件是 ZipCrypto ZIP） |
+| `apate/short.mp4` | Apate 伪装且原文件比面具短（整个原文件反序贴在面具后） |
+| `apate/chain.mp4` | Apate → ZipCrypto ZIP → PKZIP 老式分卷 的三层套娃 |
 
 ## 几个不明显的地方
 
@@ -107,6 +114,19 @@ zstd 也允许（放嵌入字典）；只看头 4 字节会认不出来，级联
 失败的单位不删，所以换密码能原地重试；源文件所在的第 0 层永远不碰。
 `DeletesIntermediatesAfterNextLayerSucceeds`、`KeepsIntermediatesWhenNextLayerFails`、
 `DeletesSplitZipPartsAfterMerging` 分别钉这三条。
+
+**Apate 伪装的识别必须有「还原出来的原文件头」这道关。** 尾巴 4 字节的合法长度很好凑（几 GB 的普通文件
+接近必然），真实 mp4 又常带着和面具相似的 `ftyp` 头，所以不能拿面具头当正面证据；`ApateDetector` 把反序头
+翻回来后要求它匹配已知文件签名，认不出来就不当 Apate（`RejectsPlainFileWithLengthLikeTail` 钉这条）。
+原文件比面具短时布局不同：整个原文件反序贴在面具后面，没有中间那段主体，`apate/short.mp4` 和
+`RevealsApateWithShortOriginal` 覆盖它。Apate 这层没有密码，报告里写「（无需密码）」，也不能把密码记进历史。
+
+**PKZIP 老式分卷的偏移是「相对所在卷」的。** `.z01`…`.zip` 和 `.001` 那套不同：中央目录每条记录有
+起始卷号（CD+34）和卷内局部头偏移，EOCD 的中央目录偏移也是相对中央目录起始卷的，首卷开头还可能有
+4 字节 `PK\x07\x08` 分卷标记。`UnitScanner` 把序号连续的一组和同名 `.zip` 合成 `IsSpannedZip` 单位，
+`ZipProbe` 通过 `ConcatenatedStream.TryGetVolumeStart` 换算物理偏移（`Layout = "volume"`），
+`GroupsSpannedZipVolumes` / `ResolvesSpannedZipMemberOffsets` / `DecryptsSpannedZipVolumes` 分别钉分组、
+偏移和端到端；`apate/chain.mp4` 走的就是真实资源那种三层套娃（`CascadesThroughApateIntoZipCryptoIntoSpanningVolumes`）。
 
 **历史密码的 LRU 是自己写的，不是 Cyjb 的 `LruCache`。** Cyjb 那个缓存按容量淘汰，但既不暴露枚举、
 也没有「使用次数」，既排不出候选顺序、也没法整份写回配置（而且它是热/冷两段淘汰的改进 LRU）。

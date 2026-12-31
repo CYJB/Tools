@@ -17,6 +17,8 @@
 #   tar/                  第一层无密码的 tar，里面装着加密的 7z 分卷（级联解）；v7.tar 没有 ustar magic
 #   compressed/           纯压缩外壳：zstd（里层是名字误导的加密 7z）、lz4（里层是 tar，tar 里是加密分卷）
 #   disguise/             伪装成 mp4 的容器：ZIP64 的 ZIP、各装一卷的两份 mp4、尾部拼接的 RAR
+#   spanned/              PKZIP 老式分卷：名字.z01 / .z02 / .zip（中央目录按卷号 + 卷内偏移）
+#   apate/                Apate v1.x 伪装：面具头 + 主体 + 反序原文件头 + 长度（含原文件比面具短、以及三层套娃）
 
 $ErrorActionPreference = 'Stop'
 
@@ -255,6 +257,109 @@ function Write-V7Tar {
 		$offset += 512 + [int]([Math]::Ceiling($size / 512.0) * 512)
 	}
 	[IO.File]::WriteAllBytes($OutPath, $bytes)
+}
+
+# ── Apate 伪装 ───────────────────────────────────────────────────────────────
+# Apate（v1.x）不改文件主体：把开头 L 字节换成「面具」文件头，末尾补上反序的原文件头和 4 字节小端 L。
+# 原文件比面具短时，面具后面直接跟反序头（没有中间那段主体）。这里按它的实现复现，生成小夹具。
+function Write-ApateDisguise {
+	param([string]$SourcePath, [string]$OutPath, [byte[]]$MaskHead)
+	[byte[]]$original = [IO.File]::ReadAllBytes($SourcePath)
+	[int]$maskLength = $MaskHead.Length
+	[int]$headLength = [Math]::Min($original.Length, $maskLength)
+	[byte[]]$reversedHead = New-Object byte[] $headLength
+	[Array]::Copy($original, 0, $reversedHead, 0, $headLength)
+	[Array]::Reverse($reversedHead)
+	$stream = New-Object System.IO.MemoryStream
+	$stream.Write($MaskHead, 0, $maskLength)
+	if ($original.Length -gt $maskLength) {
+		$stream.Write($original, $maskLength, $original.Length - $maskLength)
+	}
+	$stream.Write($reversedHead, 0, $reversedHead.Length)
+	[byte[]]$lengthBytes = [BitConverter]::GetBytes([int]$maskLength)
+	$stream.Write($lengthBytes, 0, 4)
+	[byte[]]$output = $stream.ToArray()
+	$stream.Dispose()
+	New-Dir (Split-Path -Parent $OutPath)
+	[IO.File]::WriteAllBytes($OutPath, $output)
+}
+
+# ── PKZIP 老式分卷 ───────────────────────────────────────────────────────────
+# 把普通 ZIP 改写成 .z01 / .z02 / .zip：首卷前补 4 字节分卷标记，流按字节切段，
+# 中央目录的每条记录写上「所在卷号 + 相对该卷的局部头偏移」，EOCD 的中央目录偏移也改成相对卷起点。
+function Write-SpannedZip {
+	param([string]$ZipPath, [string]$OutDir, [string]$BaseName, [int]$Volumes = 3)
+	[byte[]]$zip = [IO.File]::ReadAllBytes($ZipPath)
+	[byte[]]$marker = [byte[]](0x50, 0x4B, 0x07, 0x08)
+	[byte[]]$stream = New-Object byte[] ($zip.Length + 4)
+	[Array]::Copy($marker, 0, $stream, 0, 4)
+	[Array]::Copy($zip, 0, $stream, 4, $zip.Length)
+	[int]$eocd = -1
+	for ([int]$i = $stream.Length - 22; $i -ge 0; $i--) {
+		if ($stream[$i] -eq 0x50 -and $stream[$i + 1] -eq 0x4B -and $stream[$i + 2] -eq 5 -and $stream[$i + 3] -eq 6) {
+			$eocd = $i
+			break
+		}
+	}
+	if ($eocd -lt 0) { throw "找不到 EOCD：$ZipPath" }
+	[int]$count = [BitConverter]::ToUInt16($stream, $eocd + 10)
+	[int]$cdOffset = [int][BitConverter]::ToUInt32($stream, $eocd + 16) + 4
+	[int]$total = $stream.Length
+	[int]$lastDisk = $Volumes - 1
+	# 先读一遍中央目录，收下每条记录的局部头偏移（流前面补了标记，偏移统一 +4）。
+	[int]$p = $cdOffset
+	[int[]]$recordOffsets = New-Object int[] $count
+	[int[]]$localOffsets = New-Object int[] $count
+	for ([int]$n = 0; $n -lt $count; $n++) {
+		if (-not ($stream[$p] -eq 0x50 -and $stream[$p + 1] -eq 0x4B -and $stream[$p + 2] -eq 1 -and $stream[$p + 3] -eq 2)) {
+			throw "中央目录结构不对（偏移 $p）"
+		}
+		[int]$recordOffsets[$n] = $p
+		[int]$localOffsets[$n] = [int][BitConverter]::ToUInt32($stream, $p + 42) + 4
+		[int]$nameLength = [BitConverter]::ToUInt16($stream, $p + 28)
+		[int]$extraLength = [BitConverter]::ToUInt16($stream, $p + 30)
+		[int]$commentLength = [BitConverter]::ToUInt16($stream, $p + 32)
+		$p += 46 + $nameLength + $extraLength + $commentLength
+	}
+	# 切点放在某条记录的局部头处：每卷装完整的成员，也不把中央目录切开（否则就是残缺包）。
+	[int[]]$sortedOffsets = @($localOffsets | Sort-Object)
+	[int[]]$starts = @(0)
+	for ([int]$v = 1; $v -lt $Volumes; $v++) {
+		[int]$index = [int][Math]::Floor($sortedOffsets.Count * $v / $Volumes)
+		if ($index -ge $sortedOffsets.Count) { $index = $sortedOffsets.Count - 1 }
+		[int]$start = $sortedOffsets[$index]
+		if ($start -le $starts[$starts.Count - 1] -or $start -ge $cdOffset) {
+			throw "分卷切点不合适（偏移 $start，成员数 $count）"
+		}
+		$starts += $start
+	}
+	# 再把中央目录改写成「起始卷号 + 相对该卷的局部头偏移」。
+	for ([int]$n = 0; $n -lt $count; $n++) {
+		[int]$p = $recordOffsets[$n]
+		[int]$localOffset = $localOffsets[$n]
+		[int]$disk = 0
+		for ([int]$d = 1; $d -lt $Volumes; $d++) {
+			if ($localOffset -ge $starts[$d]) { $disk = $d } else { break }
+		}
+		[Array]::Copy([BitConverter]::GetBytes([uint32]($localOffset - $starts[$disk])), 0, $stream, $p + 42, 4)
+		[Array]::Copy([BitConverter]::GetBytes([uint16]$disk), 0, $stream, $p + 34, 2)
+	}
+	[int]$cdDisk = 0
+	for ([int]$d = 1; $d -lt $Volumes; $d++) {
+		if ($cdOffset -ge $starts[$d]) { $cdDisk = $d } else { break }
+	}
+	[Array]::Copy([BitConverter]::GetBytes([uint16]$lastDisk), 0, $stream, $eocd + 4, 2)
+	[Array]::Copy([BitConverter]::GetBytes([uint16]$cdDisk), 0, $stream, $eocd + 6, 2)
+	[Array]::Copy([BitConverter]::GetBytes([uint32]($cdOffset - $starts[$cdDisk])), 0, $stream, $eocd + 16, 4)
+	New-Dir $OutDir
+	for ([int]$v = 0; $v -lt $Volumes; $v++) {
+		[int]$start = $starts[$v]
+		[int]$end = if ($v -eq $Volumes - 1) { $total } else { $starts[$v + 1] }
+		[byte[]]$part = New-Object byte[] ($end - $start)
+		[Array]::Copy($stream, $start, $part, 0, $part.Length)
+		[string]$name = if ($v -eq $Volumes - 1) { "$BaseName.zip" } else { "$BaseName.z" + ($v + 1).ToString('00') }
+		[IO.File]::WriteAllBytes((Join-Path $OutDir $name), $part)
+	}
 }
 
 try {
@@ -513,6 +618,48 @@ try {
 	if (Test-Path $splitZipOut) { Remove-Item $splitZipOut -Recurse -Force }
 	New-Dir $splitZipOut
 	Copy-Item $outerZip (Join-Path $splitZipOut 'outer.zip') -Force
+
+	# ── PKZIP 老式分卷（.z01 / .z02 / .zip）─────────────────────────────────
+	# 真实资源里这种分卷的中央目录记录「起始卷 + 相对该卷的偏移」，首卷还常带 4 字节分卷标记。
+	[string]$spannedZip = Join-Path $work 'spanned.zip'
+	Push-Location $src
+	try {
+		Invoke-SevenZip -Arguments (@('a', '-tzip', '-mx=9', '-mem=ZipCrypto', "-p$cryptoPassword", $spannedZip,
+			'readme.txt', 'docs\second.txt', 'docs\big.txt') + $stamp)
+	}
+	finally { Pop-Location }
+	[string]$spannedDir = Join-Path $here 'spanned'
+	if (Test-Path $spannedDir) { Remove-Item $spannedDir -Recurse -Force }
+	Write-SpannedZip -ZipPath $spannedZip -OutDir $spannedDir -BaseName 'archive' -Volumes 3
+
+	# ── Apate 伪装 ─────────────────────────────────────────────────────────
+	[string]$apateDir = Join-Path $here 'apate'
+	if (Test-Path $apateDir) { Remove-Item $apateDir -Recurse -Force }
+	New-Dir $apateDir
+	# 自定义 mp4 面具（和 Apate 内置的 mp4 简易面具不同）：识别只能靠「还原出来的原文件头」
+	[byte[]]$mp4Mask = [byte[]](0x00, 0x00, 0x00, 0x20) + [Text.Encoding]::ASCII.GetBytes('ftypisom') +
+		[byte[]](0, 0, 2, 0) + [Text.Encoding]::ASCII.GetBytes('isomav01iso2mp41')
+	Write-ApateDisguise -SourcePath (Join-Path $here 'zipcrypto/zipcrypto.zip') `
+		-OutPath (Join-Path $apateDir 'disguised.mp4') -MaskHead $mp4Mask
+	# 原文件比面具短：Apate 会把整个原文件反序贴在面具后面
+	[byte[]]$builtinMask = [byte[]](0x00, 0x00, 0x00, 0x20) + [Text.Encoding]::ASCII.GetBytes('ftypisom') +
+		[byte[]](0, 0, 2, 0) + [Text.Encoding]::ASCII.GetBytes('isomiso2avc1mp41')
+	[string]$tiny = Join-Path $work 'tiny.txt'
+	# 原文件要能被还原头的文件签名认出来（这里是 GIF 的 magic），而且长度比面具短。
+	Write-Text $tiny 'GIF89a'
+	Write-ApateDisguise -SourcePath $tiny -OutPath (Join-Path $apateDir 'short.mp4') -MaskHead $builtinMask
+	# 套娃：外层面具 → ZipCrypto ZIP → PKZIP 老式分卷 → 文件（和真实资源的层次一致）
+	[string]$chainDir = Join-Path $work 'chain'
+	New-Dir $chainDir
+	Get-ChildItem $spannedDir -File | Copy-Item -Destination $chainDir
+	[string]$chainZip = Join-Path $work 'chain.zip'
+	Push-Location $chainDir
+	try {
+		Invoke-SevenZip -Arguments (@('a', '-tzip', '-mx=0', '-mem=ZipCrypto', "-p$cryptoPassword", $chainZip,
+			'archive.z01', 'archive.z02', 'archive.zip') + $stamp)
+	}
+	finally { Pop-Location }
+	Write-ApateDisguise -SourcePath $chainZip -OutPath (Join-Path $apateDir 'chain.mp4') -MaskHead $mp4Mask
 
 	Write-Host '生成完成：'
 	Get-ChildItem $here -Recurse -File | Sort-Object FullName | ForEach-Object {

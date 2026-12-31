@@ -17,7 +17,7 @@
 ```
 .
 ├── audiobook.cs / .md          # 有声书合并成带章节的 m4b，也可编辑元数据和章节
-├── auto-decrypt.cs / .md       # 批量解密伪装容器（宿主 + ZIP 信封 / 伪装 mp4）和加密压缩包（7z/RAR 分卷、tar / zstd / LZ4 外壳）
+├── auto-decrypt.cs / .md       # 批量解密伪装容器（宿主 + ZIP 信封 / 伪装 mp4 / Apate 伪装）和加密压缩包（7z/RAR 分卷、ZIP 分卷、tar / zstd / LZ4 外壳）
 ├── calibre-backup.cs / .md     # calibre 书库备份（→百度网盘）
 ├── compress-media.cs / .md     # 图片/视频压缩
 ├── convert-media.cs            # 音频转 mp3、图片转 png/jpg
@@ -56,7 +56,7 @@
 | `calibre-backup.cs` | 将 calibre 书库加密压缩并备份到百度网盘（`restore` 恢复书库、`clear-history` 清理历史记录） | 7z, baidu-pan, config-holder, md5, string |
 | `compress-media.cs` | 根据分辨率压缩图片和视频 | compress, console, task |
 | `audiobook.cs` | 把目录下的音频合并成带章节的 m4b（`merge`，同名 lrc 一起写进容器），也可以查看（`info`）、导出（`export`）和修改（`apply`）元数据与章节 | console, file, lrc, process, task, video |
-| `auto-decrypt.cs` | 扫描目录，按结构挑解密方式（ZIP 信封/伪装 mp4 的 WinZip AES、ZipCrypto、ZIP 分卷、7z/RAR 及分卷、tar 外壳），用命令行或历史密码猜；解出来的内层容器可按 `-d` 级联，解完一层就删掉中间产物（源文件不动），结果目录会压平（单目录结果直接提到 `_decrypted` 下）；历史密码带成功使用次数，超过 `MaxPasswords`（默认 100）按 LRU 淘汰 | 7z, file, config-holder + `utils/auto-decrypt/` |
+| `auto-decrypt.cs` | 扫描目录，按结构挑解密方式（ZIP 信封/伪装 mp4 的 WinZip AES、ZipCrypto、ZIP 分卷/`.z01` 老式分卷、Apate 伪装还原、7z/RAR 及分卷、tar 外壳），用命令行或历史密码猜；解出来的内层容器可按 `-d` 级联，解完一层就删掉中间产物（源文件不动），结果目录会压平（单目录结果直接提到 `_decrypted` 下）；历史密码带成功使用次数，超过 `MaxPasswords`（默认 100）按 LRU 淘汰 | 7z, file, config-holder + `utils/auto-decrypt/` |
 
 入口只需要 `#:include` 直接依赖的模块，间接依赖由各模块自己 `#:include`（因此同一个文件可能被多次引入，编译时的 CS2002 警告属正常现象）。详见 [utils/CONTEXT.md](utils/CONTEXT.md)。
 

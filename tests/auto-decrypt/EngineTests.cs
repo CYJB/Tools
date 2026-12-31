@@ -793,6 +793,120 @@ public sealed class EngineTests
 		}
 	}
 
+	/// <summary>
+	/// Apate 伪装 → ZipCrypto 的 ZIP：先还原伪装，再拿密码解压 ZIP。
+	/// 还原出来的中间文件在解出下一层之后删掉，源文件不动。
+	/// </summary>
+	[Fact]
+	public async Task CascadesThroughApateIntoZipCrypto()
+	{
+		string workspace = TestPaths.NewWorkspace("engine-apate");
+		try
+		{
+			string source = TestPaths.CopyFixture(workspace, "apate/disguised.mp4");
+			AutoDecryptReport report = await RunAsync(workspace, new PasswordBook(), [PasswordCrypto]);
+
+			Assert.Equal(2, report.Succeeded);
+			Assert.Equal(0, report.Failed);
+			Assert.Equal("Apate 伪装", report.Rows[0].Mechanism);
+			Assert.Equal("（无需密码）", report.Rows[0].Password);
+			Assert.Contains("ZipCrypto", report.Rows[1].Mechanism, StringComparison.Ordinal);
+			Assert.Equal(PasswordCrypto, report.Rows[1].Password);
+			string output = Path.Combine(workspace, "_out", "disguised");
+			Assert.Equal("auto-decrypt fixture payload v1", File.ReadAllText(Path.Combine(output, "readme.txt")));
+			Assert.Equal(new string('A', 2000), File.ReadAllText(Path.Combine(output, "docs", "big.txt")));
+			// 还原出来的 ZIP 是中间产物，解出下一层后就删了；源文件不动。
+			Assert.False(File.Exists(Path.Combine(output, "disguised.zip")));
+			Assert.True(File.Exists(source));
+		}
+		finally
+		{
+			TestPaths.Cleanup(workspace);
+		}
+	}
+
+	/// <summary>原文件比面具短：还原出来是普通文件，没有下一层可解，但也不能把内容弄丢。</summary>
+	[Fact]
+	public async Task RevealsApateWithShortOriginal()
+	{
+		string workspace = TestPaths.NewWorkspace("engine-apate-short");
+		try
+		{
+			TestPaths.CopyFixture(workspace, "apate/short.mp4");
+			AutoDecryptReport report = await RunAsync(workspace, new PasswordBook(), []);
+
+			Assert.Equal(1, report.Succeeded);
+			Assert.Equal(0, report.Failed);
+			Assert.Equal("Apate 伪装", report.Rows[0].Mechanism);
+			Assert.Equal("GIF89a", File.ReadAllText(Path.Combine(workspace, "_out", "short", "short.gif")));
+		}
+		finally
+		{
+			TestPaths.Cleanup(workspace);
+		}
+	}
+
+	/// <summary>PKZIP 老式分卷：.z01/.z02/.zip 拼成一条流，按中央目录里的卷号换算偏移再解压。</summary>
+	[Fact]
+	public async Task DecryptsSpannedZipVolumes()
+	{
+		string workspace = TestPaths.NewWorkspace("engine-spanned");
+		try
+		{
+			foreach (string fixture in Directory.GetFiles(TestPaths.Fixture("spanned")))
+			{
+				File.Copy(fixture, Path.Combine(workspace, Path.GetFileName(fixture)));
+			}
+			AutoDecryptReport report = await RunAsync(workspace, new PasswordBook(), [PasswordCrypto]);
+
+			Assert.Equal(1, report.Succeeded);
+			Assert.Equal(0, report.Failed);
+			Assert.Equal("ZIP 分卷（PKZIP，3 卷）", report.Rows[0].Mechanism);
+			string output = Path.Combine(workspace, "_out", "archive");
+			Assert.Equal("auto-decrypt fixture payload v1", File.ReadAllText(Path.Combine(output, "readme.txt")));
+			Assert.Equal("second member", File.ReadAllText(Path.Combine(output, "docs", "second.txt")));
+			Assert.Equal(new string('A', 2000), File.ReadAllText(Path.Combine(output, "docs", "big.txt")));
+		}
+		finally
+		{
+			TestPaths.Cleanup(workspace);
+		}
+	}
+
+	/// <summary>
+	/// 和真实资源一样的套娃：Apate 伪装 → ZipCrypto 的 ZIP → PKZIP 老式分卷 → 文件。
+	/// 三层都解完，中间产物（还原出的 ZIP、三个分卷）都清掉。
+	/// </summary>
+	[Fact]
+	public async Task CascadesThroughApateIntoZipCryptoIntoSpanningVolumes()
+	{
+		string workspace = TestPaths.NewWorkspace("engine-apate-chain");
+		try
+		{
+			string source = TestPaths.CopyFixture(workspace, "apate/chain.mp4");
+			AutoDecryptReport report = await RunAsync(workspace, new PasswordBook(), [PasswordCrypto]);
+
+			Assert.Equal(3, report.Succeeded);
+			Assert.Equal(0, report.Failed);
+			Assert.Equal(3, report.Rows.Count);
+			Assert.Equal("Apate 伪装", report.Rows[0].Mechanism);
+			Assert.Contains("ZipCrypto", report.Rows[1].Mechanism, StringComparison.Ordinal);
+			Assert.Equal("ZIP 分卷（PKZIP，3 卷）", report.Rows[2].Mechanism);
+			string output = Path.Combine(workspace, "_out", "chain");
+			Assert.Equal("auto-decrypt fixture payload v1", File.ReadAllText(Path.Combine(output, "readme.txt")));
+			Assert.Equal("second member", File.ReadAllText(Path.Combine(output, "docs", "second.txt")));
+			Assert.Equal(new string('A', 2000), File.ReadAllText(Path.Combine(output, "docs", "big.txt")));
+			Assert.Equal(4, report.Cleaned);
+			Assert.False(File.Exists(Path.Combine(output, "chain.zip")));
+			Assert.False(File.Exists(Path.Combine(output, "archive.z01")));
+			Assert.True(File.Exists(source));
+		}
+		finally
+		{
+			TestPaths.Cleanup(workspace);
+		}
+	}
+
 	/// <summary>跑一次引擎，depth 为 0 时用默认值。</summary>
 	private static Task<AutoDecryptReport> RunAsync(string workspace, PasswordBook book,
 		IReadOnlyList<string> passwords, int depth = 0)

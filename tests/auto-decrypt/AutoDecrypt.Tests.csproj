@@ -27,6 +27,7 @@
   <ItemGroup>
 	<Compile Include="../../utils/7z.cs" />
 	<Compile Include="../../utils/auto-decrypt.cs" />
+	<Compile Include="../../utils/auto-decrypt/apate.cs" />
 	<Compile Include="../../utils/auto-decrypt/decryptors.cs" />
 	<Compile Include="../../utils/auto-decrypt/passwords.cs" />
 	<Compile Include="../../utils/auto-decrypt/units.cs" />

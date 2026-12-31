@@ -436,6 +436,61 @@ public sealed class UnitScanTests
 		}
 	}
 
+	/// <summary>Apate 伪装文件：探测结果和选中的解密器。</summary>
+	[Fact]
+	public void ProbesApateDisguise()
+	{
+		DecryptUnit unit = Single(TestPaths.Fixture("apate/disguised.mp4"));
+		ArchiveProbe probe = ArchiveProber.Probe(unit);
+		Assert.Equal(ContainerKind.Apate, probe.Kind);
+		Assert.IsType<ApateDecryptor>(Decryptors.Select(probe));
+	}
+
+	/// <summary>
+	/// PKZIP 老式分卷：<c>.z01</c> / <c>.z02</c> / <c>.zip</c> 要合成一组，顺序是 z01 → z02 → zip，
+	/// 基名取去掉 <c>.zip</c> 之后的名字。
+	/// </summary>
+	[Fact]
+	public void GroupsSpannedZipVolumes()
+	{
+		List<string> files =
+		[
+			.. Directory.GetFiles(TestPaths.Fixture("spanned")).OrderByDescending(f => f, StringComparer.Ordinal),
+		];
+		DecryptUnit unit = Assert.Single(UnitScanner.Group(files));
+		Assert.True(unit.IsVolumes);
+		Assert.True(unit.IsSpannedZip);
+		Assert.Equal(3, unit.Files.Count);
+		Assert.EndsWith("archive.z01", unit.Files[0]);
+		Assert.EndsWith("archive.z02", unit.Files[1]);
+		Assert.EndsWith("archive.zip", unit.Files[2]);
+		Assert.Equal("archive", unit.BaseName);
+		ArchiveProbe probe = ArchiveProber.Probe(unit);
+		Assert.Equal(ContainerKind.SpannedZip, probe.Kind);
+		Assert.IsType<SpannedZipDecryptor>(Decryptors.Select(probe));
+	}
+
+	/// <summary>
+	/// PKZIP 分卷的每条中央目录记录按「起始卷 + 卷内偏移」定位：这里断言成员确实给出非零卷号，
+	/// 并且偏移已经换算到拼接流上的正确位置（而不是当成相对整条流的偏移）。
+	/// </summary>
+	[Fact]
+	public void ResolvesSpannedZipMemberOffsets()
+	{
+		string[] parts =
+		[
+			.. Directory.GetFiles(TestPaths.Fixture("spanned")).OrderBy(f => f, StringComparer.OrdinalIgnoreCase),
+		];
+		using ConcatenatedStream stream = new(parts);
+		ZipEnvelope? envelope = ZipProbe.TryRead(stream, stream.Length);
+		Assert.NotNull(envelope);
+		Assert.Equal(3, envelope!.Members.Count);
+		Assert.All(envelope.Members, m => Assert.Equal("volume", m.Layout));
+		Assert.Contains(envelope.Members, m => m.DiskStart == 0 && m.StoredOffset == 4);
+		Assert.Contains(envelope.Members, m => m.DiskStart == 1);
+		Assert.All(envelope.Members, m => Assert.True(m.DataOffset > 0));
+	}
+
 	/// <summary>构造一个单文件单位。</summary>
 	private static DecryptUnit Single(string path) => new()
 	{

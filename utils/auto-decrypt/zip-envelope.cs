@@ -81,6 +81,11 @@ public sealed class ZipMember
 	public long UncompressedSize { get; init; }
 	/// <summary>中央目录里记录的局部头偏移。</summary>
 	public long StoredOffset { get; init; }
+	/// <summary>
+	/// 中央目录里记录的起始卷号（从 0 开始）。普通 ZIP 恒为 0；PKZIP 老式分卷里局部头偏移是
+	/// 「相对这一卷」的，换算物理位置要加上该卷在拼接流里的起点。
+	/// </summary>
+	public int DiskStart { get; init; }
 	/// <summary>定位后的局部头物理位置，-1 表示没找到。</summary>
 	public long LocalHeaderOffset { get; set; } = -1;
 	/// <summary>定位后的数据区物理位置。</summary>
@@ -204,6 +209,15 @@ public static class ZipProbe
 			Add(recordedCdOffset, recordedCdOffset, cdSize, totalEntries);
 			Add(eocdOffset - cdSize, recordedCdOffset, cdSize, totalEntries);
 			Add(eocdOffset - Zip64TrailerSize - cdSize, recordedCdOffset, cdSize, totalEntries);
+			// PKZIP 老式分卷：EOCD 记的中央目录偏移是相对「中央目录起始卷」的。
+			if (stream is ConcatenatedStream volumes)
+			{
+				int cdDisk = BinaryPrimitives.ReadUInt16LittleEndian(tail.AsSpan(index + 4, 2));
+				if (volumes.TryGetVolumeStart(cdDisk, out long cdDiskStart))
+				{
+					Add(cdDiskStart + recordedCdOffset, recordedCdOffset, cdSize, totalEntries);
+				}
+			}
 		}
 		if (TryReadZip64(stream, eocdOffset, out Zip64Record record))
 		{
@@ -325,6 +339,7 @@ public static class ZipProbe
 			int extraLength = BinaryPrimitives.ReadUInt16LittleEndian(cd.AsSpan(p + 30, 2));
 			int commentLength = BinaryPrimitives.ReadUInt16LittleEndian(cd.AsSpan(p + 32, 2));
 			long storedOffset = BinaryPrimitives.ReadUInt32LittleEndian(cd.AsSpan(p + 42, 4));
+			int diskStart = BinaryPrimitives.ReadUInt16LittleEndian(cd.AsSpan(p + 34, 2));
 			int nameStart = p + 46;
 			if (nameStart + nameLength + extraLength > cd.Length)
 			{
@@ -386,6 +401,7 @@ public static class ZipProbe
 				CompressedSize = zip64Compressed ?? compressedSize,
 				UncompressedSize = zip64Uncompressed ?? uncompressedSize,
 				StoredOffset = zip64Offset ?? storedOffset,
+				DiskStart = diskStart,
 			});
 			p = nameStart + nameLength + extraLength + commentLength;
 		}
@@ -459,11 +475,19 @@ public static class ZipProbe
 	private static void ResolveDataOffsets(Stream stream, ZipEnvelope envelope)
 	{
 		long shift = envelope.Shift;
+		ConcatenatedStream? volumes = stream as ConcatenatedStream;
 		foreach (ZipMember member in envelope.Members)
 		{
 			if (member.IsDirectory)
 			{
 				member.DataOffset = 0;
+				continue;
+			}
+			// PKZIP 老式分卷：每个成员各记「起始卷号 + 相对该卷的局部头偏移」，不是整条流上的偏移。
+			if (volumes != null && volumes.TryGetVolumeStart(member.DiskStart, out long volumeStart)
+				&& TryMatchLocalHeader(stream, volumeStart + member.StoredOffset, member))
+			{
+				member.Layout = "volume";
 				continue;
 			}
 			(long Offset, string Layout)[] candidates = shift == 0
@@ -1447,6 +1471,21 @@ internal sealed class ConcatenatedStream : Stream
 	{
 		get => position;
 		set => Seek(value, SeekOrigin.Begin);
+	}
+
+	/// <summary>组成这条流的卷数。</summary>
+	public int VolumeCount => starts.Length;
+
+	/// <summary>取某一卷在这条拼接流里的起始偏移（卷号从 0 开始）。</summary>
+	public bool TryGetVolumeStart(int index, out long start)
+	{
+		if ((uint)index < (uint)starts.Length)
+		{
+			start = starts[index];
+			return true;
+		}
+		start = 0;
+		return false;
 	}
 
 	/// <inheritdoc/>

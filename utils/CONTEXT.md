@@ -88,9 +88,10 @@
 
 | 文件 | 说明 |
 |:----:|------|
-| `zip-envelope.cs` | ZIP 结构解析（EOCD / 中央目录 / 绝对·相对·混合偏移，以及 ZIP64 的「记录 + 定位器」）、WinZip AES 与 ZipCrypto 解密、分卷拼接流（`ZipProbe` / `ZipExtractor` / `CtrDecryptStream` / `ConcatenatedStream`）、成员名编码（UTF-8 标志位优先，否则 GBK / GB18030） |
-| `units.cs` | 分卷分组（序号段可夹别的字符、级联时允许跨目录成组）、容器签名探测（`UnitScanner` / `ArchiveProber`；7z / RAR / ZIP 看文件头，tar 的 magic 在第 257 字节处，zstd / LZ4 看帧头并先跳过跳过帧） |
-| `decryptors.cs` | 各种解密手段与注册表（`IDecryptor` / `ZipEnvelopeDecryptor` / `SplitZipDecryptor` / `SevenZipDecryptor` / `RarDecryptor`，以及本身不加密的外壳 `UnencryptedShellDecryptor`：`TarDecryptor` / `ZstdDecryptor` / `Lz4Decryptor`） |
+| `zip-envelope.cs` | ZIP 结构解析（EOCD / 中央目录 / 绝对·相对·混合偏移，以及 ZIP64 的「记录 + 定位器」）、WinZip AES 与 ZipCrypto 解密、分卷拼接流（`ZipProbe` / `ZipExtractor` / `CtrDecryptStream` / `ConcatenatedStream`，PKZIP 老式分卷按中央目录里的卷号 + 卷内偏移定位）、成员名编码（UTF-8 标志位优先，否则 GBK / GB18030） |
+| `apate.cs` | Apate v1.x 伪装文件的识别与还原（`ApateDetector`：尾巴 4 字节面具长度 + 反序原文件头翻回来，按已知文件签名确认、猜扩展名，流式还原，不需要密码） |
+| `units.cs` | 分卷分组（序号段可夹别的字符、级联时允许跨目录成组，以及 `.z01`…`.zip` 的 PKZIP 老式分卷）、容器签名探测（`UnitScanner` / `ArchiveProber`；7z / RAR / ZIP 看文件头，tar 的 magic 在第 257 字节处，zstd / LZ4 看帧头并先跳过跳过帧，Apate 看尾巴） |
+| `decryptors.cs` | 各种解密手段与注册表（`IDecryptor` / `ZipEnvelopeDecryptor` / `SplitZipDecryptor` / `SpannedZipDecryptor` / `ApateDecryptor` / `SevenZipDecryptor` / `RarDecryptor`，以及本身不加密的外壳 `UnencryptedShellDecryptor`：`TarDecryptor` / `ZstdDecryptor` / `Lz4Decryptor`） |
 | `passwords.cs` | 密码候选与历史（`PasswordBook`：最近成功用过的在前，带使用次数，超上限按 LRU 淘汰）、配置模型（`AutoDecryptConfig` / `PasswordUsage` 及其 JSON 转换器，兼容老配置的纯字符串数组） |
 
 新增一种加密方式：实现 `IDecryptor` 并加进 `Decryptors.All`，扫描、密码猜测、报告都不用改。
@@ -99,4 +100,6 @@
 这样「两个伪装 mp4 各装一卷」才能跨目录凑成一组；临时文件写在输出目录的上一层，不占系统盘的 `%TEMP%`。
 跑完还有一遍 `Flatten`：把套娃留下、只剩一个子目录的中间层压掉，最终内容是一层目录时直接提到输出根目录下
 （重名加序号），报告里的输出路径跟着改；只动本次运行建出来的目录，压缩包自己的目录结构不碰。
-ZIP 分卷（`SplitZipDecryptor`）连临时文件都不用：`ConcatenatedStream` 把几卷接成一条可定位的流直接解。
+ZIP 分卷（`SplitZipDecryptor` / `SpannedZipDecryptor`）连临时文件都不用：`ConcatenatedStream` 把几卷接成
+一条可定位的流直接解；PKZIP 老式分卷（`.z01`…`.zip`）的成员偏移是相对各自卷的，靠 `ConcatenatedStream`
+给出的卷起点换算，Apate 伪装（`ApateDecryptor`）还原出来的文件照常交给下一层探测。

@@ -65,6 +65,8 @@ public static class Decryptors
 	[
 		new ZipEnvelopeDecryptor(),
 		new SplitZipDecryptor(),
+		new SpannedZipDecryptor(),
+		new ApateDecryptor(),
 		new SevenZipDecryptor(),
 		new RarDecryptor(),
 		new TarDecryptor(),
@@ -145,6 +147,83 @@ public sealed class SplitZipDecryptor : IDecryptor
 		catch (Exception e) when (e is not OperationCanceledException)
 		{
 			return Task.FromResult(DecryptResult.Fail(e.Message));
+		}
+	}
+}
+
+/// <summary>
+/// PKZIP 老式分卷（<c>名字.z01</c>、<c>名字.z02</c>…<c>名字.zip</c>）：和 <c>.001</c> 那套的分卷一样拼成一条流，
+/// 区别在于中央目录里的局部头偏移是「相对条目所在的那一卷」的，解析时按卷起点换算
+/// （<see cref="ZipProbe"/> 会通过 <see cref="ConcatenatedStream.TryGetVolumeStart"/> 拿到各卷起点）。
+/// </summary>
+public sealed class SpannedZipDecryptor : IDecryptor
+{
+	/// <inheritdoc/>
+	public string Name(ArchiveProbe probe) => $"ZIP 分卷（PKZIP，{probe.Unit.Files.Count} 卷）";
+
+	/// <inheritdoc/>
+	public bool Match(ArchiveProbe probe) => probe.Kind == ContainerKind.SpannedZip;
+
+	/// <inheritdoc/>
+	public Task<DecryptResult> RunAsync(ArchiveProbe probe, IReadOnlyList<string> passwords, string outputDir,
+		Action<string>? log, CancellationToken cancellationToken)
+	{
+		try
+		{
+			using ConcatenatedStream stream = new(probe.Unit.Files);
+			ZipEnvelope? envelope = ZipProbe.TryRead(stream, stream.Length);
+			if (envelope == null)
+			{
+				return Task.FromResult(DecryptResult.Fail("分卷拼起来不是完整的 ZIP（可能缺卷或卷序不对）"));
+			}
+			log?.Invoke($"分卷拼成 {stream.Length} 字节的 ZIP：{envelope.Describe()}");
+			ZipExtractResult result = ZipExtractor.Extract(envelope, stream, passwords, outputDir, log);
+			return Task.FromResult(DecryptResult.Ok(result.Password, result.Files));
+		}
+		catch (ZipPasswordException e)
+		{
+			return Task.FromResult(DecryptResult.Fail(e.Message, e.NeedsPassword));
+		}
+		catch (Exception e) when (e is not OperationCanceledException)
+		{
+			return Task.FromResult(DecryptResult.Fail(e.Message));
+		}
+	}
+}
+
+/// <summary>
+/// Apate（v1.x）伪装文件：把原文件头换成一个「面具」文件头、原文件头倒序藏在末尾并记下面具长度。
+/// 还原不需要密码，只要按末尾的长度把倒序的原文件头翻回来、截掉尾巴；还原出来的东西
+/// 再交给级联（通常是加密的 ZIP / 7z）继续解。
+/// </summary>
+public sealed class ApateDecryptor : IDecryptor
+{
+	/// <inheritdoc/>
+	public string Name(ArchiveProbe probe) => "Apate 伪装";
+
+	/// <inheritdoc/>
+	public bool Match(ArchiveProbe probe) => probe.Kind == ContainerKind.Apate;
+
+	/// <inheritdoc/>
+	public async Task<DecryptResult> RunAsync(ArchiveProbe probe, IReadOnlyList<string> passwords, string outputDir,
+		Action<string>? log, CancellationToken cancellationToken)
+	{
+		try
+		{
+			if (!ApateDetector.TryRead(probe.FirstFile, out ApateInfo info))
+			{
+				return DecryptResult.Fail("不是 Apate 伪装文件");
+			}
+			// 还原出来的文件名沿用源文件的基名，扩展名按内容猜（ZIP / 7z / RAR……），
+			// 级联的下一层和报告里都能一眼看出是什么。
+			string destination = Path.Combine(outputDir, probe.Unit.BaseName + ApateDetector.GetExtension(info.OriginalHead));
+			log?.Invoke($"还原 Apate 伪装：面具 {info.MaskLength} 字节，原文件 {info.OriginalLength} 字节");
+			await ApateDetector.RevealAsync(probe.FirstFile, destination, info, cancellationToken);
+			return DecryptResult.Ok(null, [destination]);
+		}
+		catch (Exception e) when (e is not OperationCanceledException)
+		{
+			return DecryptResult.Fail(e.Message);
 		}
 	}
 }

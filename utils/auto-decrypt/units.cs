@@ -2,6 +2,7 @@
 #nullable enable
 
 using System.Buffers.Binary;
+using System.Globalization;
 using System.Text.RegularExpressions;
 
 /// <summary>容器类型。</summary>
@@ -23,6 +24,10 @@ public enum ContainerKind
 	Zstd,
 	/// <summary>LZ4 压缩流（<c>.lz4</c> / <c>.tar.lz4</c>，本身不加密）。</summary>
 	Lz4,
+	/// <summary>Apate 伪装文件（改写文件头、末尾补反转的原文件头和面具长度，还原后可能是任意文件）。</summary>
+	Apate,
+	/// <summary>PKZIP 的老式分卷：<c>名字.z01</c>、<c>名字.z02</c>…<c>名字.zip</c>，各卷偏移按卷算。</summary>
+	SpannedZip,
 }
 
 /// <summary>
@@ -34,6 +39,13 @@ public sealed class DecryptUnit
 	public required string BaseName { get; init; }
 	/// <summary>参与的文件，分卷时按序号升序。</summary>
 	public required List<string> Files { get; init; }
+
+	/// <summary>
+	/// 是不是 PKZIP 老式分卷（<c>名字.z01</c>…<c>名字.zip</c>）。这种分卷的中央目录里每条记录都带
+	/// 「起始卷号 + 相对该卷的偏移」，解析时要按卷的起点换算，和使用 <c>.001</c> 命名、偏移相对整条流的
+	/// 分卷不是一回事。
+	/// </summary>
+	public bool IsSpannedZip { get; init; }
 
 	/// <summary>是否为分卷。</summary>
 	public bool IsVolumes => Files.Count > 1;
@@ -61,6 +73,13 @@ public static class UnitScanner
 	/// </remarks>
 	private static readonly Regex VolumePattern = new(
 		@"^(?<stem>.+)\.(?<token>(?:[^.\d\\/]*\d){3})(?<tail>(?:\.[^./\\]+)?)$", RegexOptions.Compiled);
+
+	/// <summary>
+	/// PKZIP 老式分卷的前几卷：<c>名字.z01</c>、<c>名字.z02</c>…（最后卷固定叫 <c>名字.zip</c>）。
+	/// 序号至少两位，和 <c>.001</c> 那套分开认。
+	/// </summary>
+	private static readonly Regex SpannedPartPattern = new(
+		@"^(?<stem>.+)\.z(?<index>\d{2,})$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
 	/// <summary>
 	/// 基名里要一层层剥掉的「外壳」扩展名：压缩包（7z / zip / rar）、tar，以及解压之后里层通常还是容器的
@@ -99,9 +118,29 @@ public static class UnitScanner
 		Dictionary<string, List<(int Index, string File)>> groups = new(StringComparer.OrdinalIgnoreCase);
 		// 伪装成可执行文件的首卷（名字.7z.exe）：先记下它属于哪一组，等分卷收齐了再挂上去。
 		Dictionary<string, string> disguisedFirst = new(StringComparer.OrdinalIgnoreCase);
+		// PKZIP 老式分卷：z01/z02… 按序号收，最后卷 .zip 单独记。
+		Dictionary<string, List<(int Index, string File)>> spannedParts = new(StringComparer.OrdinalIgnoreCase);
+		Dictionary<string, string> spannedLast = new(StringComparer.OrdinalIgnoreCase);
 		foreach (string file in files)
 		{
 			string name = Path.GetFileName(file);
+			Match spannedPart = SpannedPartPattern.Match(name);
+			if (spannedPart.Success && int.TryParse(spannedPart.Groups["index"].Value, NumberStyles.None,
+				CultureInfo.InvariantCulture, out int spannedIndex))
+			{
+				string spannedKey = KeyOf(file, spannedPart.Groups["stem"].Value, "", crossDirectories);
+				if (!spannedParts.TryGetValue(spannedKey, out List<(int Index, string File)>? spannedList))
+				{
+					spannedList = [];
+					spannedParts[spannedKey] = spannedList;
+				}
+				spannedList.Add((spannedIndex, file));
+			}
+			else if (name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+			{
+				spannedLast.TryAdd(
+					KeyOf(file, Path.GetFileNameWithoutExtension(name), "", crossDirectories), file);
+			}
 			Match match = VolumePattern.Match(name);
 			if (!match.Success)
 			{
@@ -122,6 +161,35 @@ public static class UnitScanner
 		}
 		List<DecryptUnit> units = [];
 		HashSet<string> attached = new(StringComparer.OrdinalIgnoreCase);
+		// 先凑 PKZIP 老式分卷：序号要从 01 连续、末尾必须有同名 .zip、首卷要以 ZIP 局部头开头。
+		foreach ((string key, List<(int Index, string File)> parts) in spannedParts)
+		{
+			if (!spannedLast.TryGetValue(key, out string? last))
+			{
+				continue;
+			}
+			parts.Sort((a, b) => a.Index.CompareTo(b.Index));
+			bool contiguous = parts.Count >= 1 && parts[0].Index == 1;
+			for (int i = 1; contiguous && i < parts.Count; i++)
+			{
+				contiguous = parts[i].Index == parts[i - 1].Index + 1;
+			}
+			if (!contiguous || !ArchiveProber.HasSpannedZipSignature(parts[0].File))
+			{
+				continue;
+			}
+			List<string> spannedFiles = [.. parts.Select(p => p.File), last];
+			foreach (string spannedFile in spannedFiles)
+			{
+				attached.Add(spannedFile);
+			}
+			units.Add(new DecryptUnit
+			{
+				BaseName = BaseNameOf(Path.GetFileName(last)),
+				Files = spannedFiles,
+				IsSpannedZip = true,
+			});
+		}
 		foreach ((string key, List<(int Index, string File)> list) in groups)
 		{
 			list.Sort((a, b) => a.Index.CompareTo(b.Index));
@@ -333,6 +401,11 @@ public static class ArchiveProber
 		// 分卷的后续卷只是数据片段，结构上认不出来；只看首卷的签名。
 		if (unit.IsVolumes)
 		{
+			if (unit.IsSpannedZip)
+			{
+				probe.Kind = ContainerKind.SpannedZip;
+				return probe;
+			}
 			// 首卷是 ZIP 局部头：这一组是「ZIP 分卷」，按顺序拼起来才是一个完整的 ZIP。
 			if (StartsWith(head, ZipLocalSignature))
 			{
@@ -345,6 +418,11 @@ public static class ArchiveProber
 		{
 			probe.Kind = ContainerKind.Zip;
 			probe.Zip = zip;
+			return probe;
+		}
+		if (ApateDetector.TryRead(unit.FirstFile, out _))
+		{
+			probe.Kind = ContainerKind.Apate;
 			return probe;
 		}
 		long offset = FindTrailingSignature(unit.FirstFile);
@@ -396,6 +474,21 @@ public static class ArchiveProber
 		byte[] head = ReadHead(path, 8);
 		return StartsWith(head, SevenZSignature) || StartsWith(head, Rar4Signature)
 			|| StartsWith(head, Rar5Signature) || StartsWith(head, ZipLocalSignature);
+	}
+
+	/// <summary>
+	/// PKZIP 老式分卷的首卷签名：正常是 ZIP 局部头；也允许前面先有一个 4 字节的分卷标记
+	/// <c>PK\x07\x08</c>（老式工具会在首卷开头补这个标记，后续卷的偏移也把它算在内）。
+	/// </summary>
+	public static bool HasSpannedZipSignature(string path)
+	{
+		byte[] head = ReadHead(path, 8);
+		if (StartsWith(head, ZipLocalSignature))
+		{
+			return true;
+		}
+		return StartsWith(head, [0x50, 0x4B, 0x07, 0x08])
+			&& head.Length >= 8 && head.AsSpan(4).StartsWith(ZipLocalSignature);
 	}
 
 	/// <summary>文件是不是 tar（magic 在头部 257 字节处，老式 V7 tar 靠校验和认）。</summary>

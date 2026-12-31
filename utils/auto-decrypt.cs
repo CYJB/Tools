@@ -1,4 +1,5 @@
 #!/usr/bin/env -S dotnet --
+#:include auto-decrypt/apate.cs
 #:include auto-decrypt/passwords.cs
 #:include auto-decrypt/zip-envelope.cs
 #:include auto-decrypt/units.cs
@@ -520,8 +521,9 @@ public sealed class AutoDecryptEngine(PasswordBook passwords, Action<string>? on
 		{
 			// 7z / RAR / ZIP 的签名在文件头；tar 的 magic 在头部 257 字节处（老式 V7 tar 没有 magic，按校验和认）；
 			// zstd / LZ4 这种纯压缩外壳只看头部 4 字节，摊开之后里层还要接着解。
-			if (ArchiveProber.HasArchiveSignature(file) || ArchiveProber.HasTarSignature(file)
-				|| ArchiveProber.HasCompressedSignature(file))
+			// PKZIP 老式分卷的首卷后面还要接着拼卷；Apate 伪装文件靠尾巴判断，还原出来通常还是容器。
+			if (unit.IsSpannedZip || ApateDetector.IsApate(file) || ArchiveProber.HasArchiveSignature(file)
+				|| ArchiveProber.HasTarSignature(file) || ArchiveProber.HasCompressedSignature(file))
 			{
 				return true;
 			}
