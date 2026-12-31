@@ -255,6 +255,8 @@ sealed class RecognizeContentsCommand : AsyncCommand<RecognizeContentsCommand.Se
 				}
 				// 兼容模型把真正的页码写进标题、只输出 0,1,2… 序号的毛病。
 				TryRepairSequentialIndex(parsed);
+				// 页码顺序不递增不是失败条件：有些目录本身就按别的顺序排列（如按栏目分组），
+				// 只会在结果出来后显著提示，仍然允许继续重命名。
 				var failure = Validate(parsed);
 				if (failure is null)
 				{
@@ -293,6 +295,11 @@ sealed class RecognizeContentsCommand : AsyncCommand<RecognizeContentsCommand.Se
 			return 1;
 		}
 
+		// 页码顺序不递增时只提示、不拦截：目录本来就不一定按页码从小到大排。
+		foreach (var warning in GetWarnings(items))
+		{
+			AnsiConsole.MarkupLine($"[bold yellow]注意：{warning.EscapeMarkup()}[/]");
+		}
 		// 目录上的页码有时与文件名并不完全一致（缺封面页、编号从 0 开始等），这里自动对齐。
 		var offset = ChooseOffset(items.Select(item => item.PageId).ToList(), files);
 		if (offset != 0)
@@ -592,19 +599,33 @@ sealed class RecognizeContentsCommand : AsyncCommand<RecognizeContentsCommand.Se
 		{
 			problems.Add($"页码重复：{string.Join("、", duplicates)}");
 		}
-		for (var i = 1; i < items.Count; i++)
-		{
-			if (items[i].PageId <= items[i - 1].PageId)
-			{
-				problems.Add("页码没有按从小到大的顺序排列，顺序可能错乱");
-				break;
-			}
-		}
 		if (IsSequentialIndex(items))
 		{
 			problems.Add($"页码看起来是 0,1,2… 这样的序号（{string.Join(",", items.Select(item => item.PageId))}），不是图上印的页码");
 		}
 		return problems.Count == 0 ? null : string.Join("；", problems) + "。";
+	}
+
+	/// <summary>
+	/// 收集不阻止重命名的提示。页码不按从小到大排列很常见（目录本身可能按栏目或其它顺序编排），
+	/// 因此只给出醒目提示，让用户核对后再重命名，而不是当成识别失败。
+	/// </summary>
+	private static List<string> GetWarnings(List<Result> items)
+	{
+		List<string> warnings = new();
+		List<string> descents = new();
+		for (var i = 1; i < items.Count; i++)
+		{
+			if (items[i].PageId < items[i - 1].PageId)
+			{
+				descents.Add($"{items[i - 1].PageId} → {items[i].PageId}");
+			}
+		}
+		if (descents.Count > 0)
+		{
+			warnings.Add($"页码没有按从小到大的顺序排列（{string.Join("、", descents)}），顺序可能是目录本身如此，也可能是识别错乱，请核对结果后再重命名");
+		}
+		return warnings;
 	}
 
 	/// <summary>
@@ -666,17 +687,9 @@ sealed class RecognizeContentsCommand : AsyncCommand<RecognizeContentsCommand.Se
 			{
 				continue;
 			}
-			// 真正的页码应该是递增的。
-			var increasing = true;
-			for (var i = 1; i < repaired.Count; i++)
-			{
-				if (repaired[i].PageId <= repaired[i - 1].PageId)
-				{
-					increasing = false;
-					break;
-				}
-			}
-			if (!increasing)
+			// 页码必须有效且互不相同；顺序递增不作要求，目录本来就可能不是按页码升序排列的。
+			var valid = repaired.All(item => item.PageId > 0) && repaired.Select(item => item.PageId).Distinct().Count() == repaired.Count;
+			if (!valid)
 			{
 				continue;
 			}
